@@ -1,0 +1,45 @@
+{
+  "name": "socialhub-electron",
+  "version": "1.5.0",
+  "description": "玑珐AI发布中心 Electron 客户端",
+  "main": "out/main/index.js",
+  "author": "Salger AI",
+  "license": "UNLICENSED",
+  "scripts": {
+    "postinstall": "node scripts/install-electron.cjs",
+    "predev": "node scripts/install-electron.cjs",
+    "prestart": "node scripts/install-electron.cjs",
+    "dev": "node scripts/run-electron-vite.cjs dev",
+    "start": "node scripts/run-electron-vite.cjs preview",
+    "build": "pnpm typecheck && electron-vite build",
+    "typecheck": "vue-tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "pack": "pnpm build && electron-builder --dir",
+    "dist": "pnpm build && electron-builder"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "^2.3.2",
+    "element-plus": "^2.14.8",
+    "pinia": "^4.1.0",
+    "vue": "^3.5.46",
+    "vue-router": "^5.5.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@vitejs/plugin-vue": "^6.0.11",
+    "electron": "44.11.5",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "typescript": "5.9.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1",
+    "vue-tsc": "^3.2.5"
+  },
+  "build": {
+    "appId": "cn.salger.socialhub.electron",
+    "productName": "玑珐AI发布中心",
+    "executableName": "SocialHubElectron"
+  }
+}

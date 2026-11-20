@@ -1,0 +1,31 @@
+appId: cn.salger.socialhub.electron
+productName: 玑珐AI发布中心
+executableName: SocialHubElectron
+asar: true
+directories:
+  output: dist
+  buildResources: resources
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: resources
+    to: resources
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+  icon: resources/icons/app.ico
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 玑珐AI发布中心
+  artifactName: 玑珐AI发布中心-${version}-安装包.${ext}
+portable:
+  artifactName: 玑珐AI发布中心-${version}-便携版.${ext}
