@@ -1,5 +1,5 @@
 import { APP_NAME, IPC, PARTITIONS } from "@shared/constants";
-import { app, BrowserWindow, net, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, crashReporter, net, safeStorage, session, shell } from "electron";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { CollectorManager } from "./browser/collector-manager";
@@ -28,6 +28,14 @@ const userDataPath =
   process.env.SOCIALHUB_USER_DATA || join(app.getPath("appData"), "SocialHubElectron");
 mkdirSync(userDataPath, { recursive: true });
 app.setPath("userData", userDataPath);
+
+// 必须显式启动 crashpad：未连接时主进程致命错误只会以 0xFFFF7003（-36861）退出，
+// 只打印 "not connected"，拿不到崩溃转储，无法定位真实原因。
+crashReporter.start({
+  uploadToServer: false,
+  submitURL: "",
+  compress: true
+});
 
 const singleInstanceLock = app.requestSingleInstanceLock();
 if (!singleInstanceLock) {

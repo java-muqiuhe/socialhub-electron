@@ -39,3 +39,23 @@ if (!existsSync(runtimeExecutable)) {
 if (!existsSync(runtimeExecutable)) {
   throw new Error(`Electron runtime copy failed: ${runtimeExecutable}`);
 }
+
+// 手动复制出来的目录不会带上安装器才会写入的 AppContainer ACL；
+// 缺少该权限时，Windows 11 部分版本上沙箱子进程（GPU 等）无法读取运行时文件而启动失败。
+// 参见 electron/electron#51761、#52098。授予失败不阻断安装。
+if (process.platform === "win32") {
+  const grant = spawnSync(
+    "icacls",
+    [
+      runtimeRoot,
+      "/grant",
+      "*S-1-15-2-1:(OI)(CI)(RX)",
+      "*S-1-15-2-2:(OI)(CI)(RX)",
+      "/T"
+    ],
+    { stdio: "pipe" }
+  );
+  if (grant.status !== 0) {
+    console.warn(`icacls grant failed (exit ${grant.status}); sandboxed child processes may fail to start`);
+  }
+}

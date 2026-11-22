@@ -99,7 +99,16 @@ export class SsoLoginWindow {
         settled = true;
         cleanup();
         if (!window.isDestroyed()) {
-          window.close();
+          // Chromium 在 did-start-navigation / did-redirect-navigation 等事件同步派发
+          // 期间将 NavigationRequest 标记为不可析构（is_safe_to_delete_，见
+          // NavigationRequest::~NavigationRequest 的 CHECK）。若在事件回调里同步
+          // close()，窗口关闭会取消正在派发的导航并在析构中触发 CHECK，进程以
+          // int3（退出码 0x80000003 / -2147483645）直接崩溃。推迟到派发结束后关闭。
+          setImmediate(() => {
+            if (!window.isDestroyed()) {
+              window.close();
+            }
+          });
         }
         if (ticket) {
           resolve(ticket);
