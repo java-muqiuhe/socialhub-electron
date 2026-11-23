@@ -1,755 +1,433 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { ElMessage, ElMessageBox } from "element-plus";
-import {
-  Connection,
-  Refresh,
-  SwitchButton,
-  Upload,
-  User
-} from "@element-plus/icons-vue";
-import {
-  PLATFORMS,
-  PLATFORM_META,
-  SERVER_OPTIONS,
-  type Platform
-} from "@shared/constants";
-import type {
-  CollectorPlatformState,
-  CollectorPlatformStatus,
-  ServerAccount
-} from "@shared/contracts";
-import CollectorCanvas from "../components/CollectorCanvas.vue";
-import LogPanel from "../components/LogPanel.vue";
-import PlatformBadge from "../components/PlatformBadge.vue";
+import { computed, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import { Connection, Loading, Refresh, UserFilled } from "@element-plus/icons-vue";
+import { PLATFORMS, PLATFORM_META, type Platform } from "@shared/constants";
+import type { ServerAccount } from "@shared/contracts";
+import PlatformLogo from "../components/PlatformLogo.vue";
+import PreviewCanvas from "../components/PreviewCanvas.vue";
+import PreviewScrollbar from "../components/PreviewScrollbar.vue";
 import { useAppStore } from "../stores/app";
 import { toErrorMessage } from "../utils/errors";
 
-type TagType = "success" | "warning" | "danger" | "info";
-
-interface CollectorRow {
-  key: string;
-  slot: number;
-  source: string;
-  nickname: string;
-  platform: Platform;
-  status: CollectorPlatformStatus;
-  message: string;
-}
-
 const store = useAppStore();
-const serverUrl = ref(store.settings?.serverUrl || SERVER_OPTIONS[0].value);
-const slotCount = ref(store.settings?.defaultSlots || 1);
-const selectedAccounts = ref<ServerAccount[]>([]);
+const route = useRoute();
+const router = useRouter();
+const routeError = ref("");
 const working = ref(false);
-const uploading = ref(false);
 
-const busy = computed(() => store.busy || working.value);
-const activeSlot = computed(() => {
-  const slots = store.collector.slots;
-  return slots.find((item) => item.slot === store.collector.activeSlot) || slots[0];
-});
-const readyCount = computed(
+const routePlatform = computed<Platform | undefined>(() =>
+  parsePlatform(route.query.platform)
+);
+const routeAccountId = computed(() => String(route.query.account || ""));
+const routeNewAccount = computed(
+  () => route.query.new === "1" && Boolean(routePlatform.value)
+);
+const activeTab = computed(() => store.activePreviewTab);
+const hasTabs = computed(() => store.preview.tabs.length > 0);
+const activePlatform = computed(
+  () => activeTab.value?.platform || routePlatform.value
+);
+const pendingOpen = computed(
   () =>
-    store.collector.slots.reduce(
-      (total, slot) => total + slot.platforms.filter((item) => item.ready).length,
-      0
-    )
+    Boolean(routePlatform.value) &&
+    (Boolean(routeAccountId.value) || routeNewAccount.value) &&
+    !activeTab.value
 );
-const uploadedCount = computed(
+const browserReady = computed(
   () =>
-    store.collector.slots.reduce(
-      (total, slot) =>
-        total + slot.platforms.filter((item) => item.status === "uploaded").length,
-      0
-    )
+    Boolean(activeTab.value?.sessionId) &&
+    !store.previewLoading &&
+    !routeError.value &&
+    activeTab.value?.phase !== "error"
 );
-const collectorRows = computed<CollectorRow[]>(() =>
-  store.collector.slots.flatMap((slot) =>
-    slot.platforms.map((state) => ({
-      key: `${slot.slot}-${state.platform}`,
-      slot: slot.slot,
-      source: slot.label,
-      nickname: state.nickname || "—",
-      platform: state.platform,
-      status: state.status,
-      message: state.message || "—"
-    }))
-  )
+const stateMessage = computed(
+  () =>
+    activeTab.value?.message ||
+    store.preview.tabs.find((tab) => tab.tabId === store.preview.activeTabId)
+      ?.message ||
+    "正在读取账号页面…"
 );
-const reloginAccount = computed(() => {
-  if (selectedAccounts.value.length !== 1) {
-    return null;
+const previewNotice = computed(() => {
+  const tab = activeTab.value;
+  if (
+    !tab?.message ||
+    (tab.phase !== "login_required" && tab.phase !== "syncing")
+  ) {
+    return "";
   }
-  const account = selectedAccounts.value[0];
-  return store.validations[account.id]?.valid === false ? account : null;
+  return tab.message;
 });
 
-function platformState(platform: Platform): CollectorPlatformState | undefined {
-  return activeSlot.value?.platforms.find((item) => item.platform === platform);
+function parsePlatform(value: unknown): Platform | undefined {
+  const text = String(value || "");
+  return PLATFORMS.includes(text as Platform) ? (text as Platform) : undefined;
 }
 
-function platformStatusLabel(platform: Platform): string {
-  const state = platformState(platform);
-  return state ? statusLabel(state.status) : "未打开";
+function findAccount(accountId: string): ServerAccount | undefined {
+  return store.accounts.find((item) => item.id === accountId);
 }
 
-function platformStatusType(platform: Platform): TagType {
-  const state = platformState(platform);
-  return state ? statusType(state.status) : "info";
-}
-
-function statusLabel(status: CollectorPlatformStatus): string {
-  const labels: Record<CollectorPlatformStatus, string> = {
-    waiting: "等待登录",
-    partial: "部分就绪",
-    ready: "可上传",
-    uploading: "上传中",
-    uploaded: "已上传",
-    session_destroyed: "会话已销毁",
-    closed: "已关闭"
-  };
-  return labels[status];
-}
-
-function statusType(status: CollectorPlatformStatus): TagType {
-  if (status === "ready" || status === "uploaded") {
-    return "success";
-  }
-  if (status === "partial" || status === "uploading") {
-    return "warning";
-  }
-  if (status === "session_destroyed") {
-    return "danger";
-  }
-  return "info";
-}
-
-function accountStatusLabel(account: ServerAccount): string {
-  const validation = store.validations[account.id];
-  if (!validation) {
-    return "未检测";
-  }
-  return validation.valid ? "有效" : "失效";
-}
-
-function accountStatusType(account: ServerAccount): TagType {
-  const validation = store.validations[account.id];
-  if (!validation) {
-    return "info";
-  }
-  return validation.valid ? "success" : "danger";
-}
-
-function accountMessage(account: ServerAccount): string {
-  return store.validations[account.id]?.message || "尚未检测服务器 Cookie 有效性";
-}
-
-function handleAccountSelection(rows: ServerAccount[]): void {
-  selectedAccounts.value = rows;
-}
-
-async function handleLogin(): Promise<void> {
-  const target = serverUrl.value.trim();
-  if (!target) {
-    ElMessage.warning("请选择或输入服务器地址");
+async function syncRoutePreview(): Promise<void> {
+  if (!store.ready || !store.authenticated) {
     return;
   }
-  try {
-    await store.login(target);
-    ElMessage.success("后台登录成功");
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  }
-}
-
-async function handleTestConnection(): Promise<void> {
-  if (!serverUrl.value.trim()) {
-    ElMessage.warning("请选择或输入服务器地址");
+  if (working.value) {
     return;
   }
-  working.value = true;
-  try {
-    const result = await store.testConnection(serverUrl.value.trim());
-    if (result.reachable && result.tokenValid) {
-      ElMessage.success(result.message);
-    } else if (result.reachable) {
-      ElMessage.warning(result.message);
-    } else {
-      ElMessage.error(result.message);
+
+  const platform = routePlatform.value;
+  const accountId = routeAccountId.value;
+  const newAccount = routeNewAccount.value;
+  const routeTabId = String(route.query.tab || "");
+
+  if (!platform && !accountId && !newAccount) {
+    routeError.value = "";
+    if (
+      routeTabId &&
+      routeTabId !== store.preview.activeTabId &&
+      store.preview.tabs.some((tab) => tab.tabId === routeTabId)
+    ) {
+      try {
+        await store.activatePreviewTab({ tabId: routeTabId });
+      } catch (error) {
+        routeError.value = toErrorMessage(error);
+      }
     }
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handleLogout(): Promise<void> {
-  try {
-    await ElMessageBox.confirm(
-      "退出后将清除本地加密 Token 和 SSO 浏览器会话，平台账号不受影响。是否继续？",
-      "退出登录",
-      { type: "warning", confirmButtonText: "退出登录", cancelButtonText: "取消" }
-    );
-  } catch {
     return;
   }
-  working.value = true;
-  try {
-    await store.logout();
-    ElMessage.success("已退出后台登录");
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
 
-async function handleOpenCollector(): Promise<void> {
-  if (store.collector.open) {
-    try {
-      await ElMessageBox.confirm(
-        "当前授权窗口将被关闭并使用新的窗口数量重新打开，未上传的登录状态会丢失。是否继续？",
-        "重新打开授权窗口",
-        { type: "warning", confirmButtonText: "重新打开", cancelButtonText: "取消" }
-      );
-    } catch {
-      return;
-    }
-  }
-  working.value = true;
-  try {
-    await store.openCollector({ slots: slotCount.value });
-    await store.inspectCollector(false);
-    ElMessage.success(`已打开 ${slotCount.value} 个账号授权窗口`);
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handlePlatformLogin(platform: Platform): Promise<void> {
-  working.value = true;
-  try {
-    await store.openPlatformLogin(platform);
-    ElMessage.success(`已打开${PLATFORM_META[platform].label}登录页，请在授权区域完成登录`);
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handleCloseCollector(): Promise<void> {
-  working.value = true;
-  try {
-    await store.closeCollector();
-    ElMessage.success("已关闭账号授权浏览器");
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handleRefreshStatus(): Promise<void> {
-  working.value = true;
-  try {
-    await store.inspectCollector(true);
-    ElMessage.success("Cookie 状态已刷新");
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handleUpload(): Promise<void> {
-  uploading.value = true;
-  working.value = true;
-  try {
-    const summary = await store.uploadCookies();
-    if (summary.failedCount) {
-      ElMessage.warning(summary.message);
-    } else if (summary.successCount) {
-      ElMessage.success(summary.message);
-    } else {
-      ElMessage.info(summary.message);
-    }
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    uploading.value = false;
-    working.value = false;
-  }
-}
-
-async function handleValidate(): Promise<void> {
-  working.value = true;
-  try {
-    const ids = selectedAccounts.value.map((item) => item.id);
-    const results = await store.validateAccounts(ids.length ? ids : undefined);
-    const invalid = results.filter((item) => !item.valid).length;
-    if (invalid) {
-      ElMessage.warning(`检测完成：${results.length} 个账号中 ${invalid} 个 Cookie 已失效`);
-    } else {
-      ElMessage.success(`检测完成：${results.length} 个账号 Cookie 均有效`);
-    }
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handleRefreshAccounts(): Promise<void> {
-  working.value = true;
-  try {
-    await store.refreshAccounts();
-    ElMessage.success(`已刷新服务器账号，共 ${store.accounts.length} 个`);
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-async function handleRelogin(): Promise<void> {
-  const account = reloginAccount.value;
-  if (!account) {
-    ElMessage.warning("请选择一个已检测为失效的服务器账号");
-    return;
-  }
-  try {
-    await ElMessageBox.confirm(
-      `将打开${PLATFORM_META[account.platform].label}登录页，重新授权账号“${account.nickname}”并覆盖服务器 Cookie。是否继续？`,
-      "重新登录",
-      { type: "warning", confirmButtonText: "重新登录", cancelButtonText: "取消" }
-    );
-  } catch {
-    return;
-  }
-  working.value = true;
-  try {
-    await store.openPlatformLogin(account.platform, account);
-    ElMessage.success("已打开重新授权登录页，请完成登录后上传 Cookie");
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  } finally {
-    working.value = false;
-  }
-}
-
-function reloginRow(account: ServerAccount): void {
-  selectedAccounts.value = [account];
-  void handleRelogin();
-}
-
-async function selectSlot(slot: number): Promise<void> {
-  const target = store.collector.slots.find((item) => item.slot === slot);
-  const platform =
-    target?.platforms.find((item) => item.platform === store.collector.activePlatform)
-      ?.platform || target?.platforms[0]?.platform;
   if (!platform) {
+    routeError.value = "平台参数无效，请从左侧重新选择账号";
     return;
   }
+
+  const existing = newAccount
+    ? store.preview.tabs.find(
+        (tab) =>
+          tab.platform === platform && tab.mode === "login" && !tab.accountId
+      )
+    : store.preview.tabs.find((tab) => tab.accountId === accountId);
+  if (existing) {
+    try {
+      if (store.preview.activeTabId !== existing.tabId) {
+        await store.activatePreviewTab({ tabId: existing.tabId });
+      }
+      await router.replace({
+        path: "/accounts",
+        query: { tab: existing.tabId }
+      });
+    } catch (error) {
+      routeError.value = toErrorMessage(error);
+    }
+    return;
+  }
+
+  routeError.value = "";
+  working.value = true;
   try {
-    await store.switchCollector({ slot, platform });
+    if (newAccount) {
+      await store.previewLogin({ platform });
+    } else if (accountId) {
+      let account = findAccount(accountId);
+      if (!account) {
+        await store.refreshAccounts().catch(() => undefined);
+        account = findAccount(accountId);
+      }
+      if (!account) {
+        throw new Error("账号不存在或已被删除，请刷新左侧账号列表");
+      }
+      await store.previewAccount({ account });
+    }
+    const activeTabId = store.preview.activeTabId;
+    if (activeTabId) {
+      await router.replace({
+        path: "/accounts",
+        query: { tab: activeTabId }
+      });
+    }
   } catch (error) {
-    ElMessage.error(toErrorMessage(error));
+    routeError.value = toErrorMessage(error);
+  } finally {
+    working.value = false;
   }
 }
 
-async function selectPlatform(platform: Platform): Promise<void> {
-  const slot = activeSlot.value?.slot;
-  if (!slot) {
+async function retryPreview(): Promise<void> {
+  routeError.value = "";
+  if (
+    routePlatform.value &&
+    (routeAccountId.value || routeNewAccount.value)
+  ) {
+    await syncRoutePreview();
     return;
   }
+  if (!activeTab.value?.tabId) {
+    await syncRoutePreview();
+    return;
+  }
+  working.value = true;
   try {
-    await store.switchCollector({ slot, platform });
+    await store.reloadPreview({ tabId: activeTab.value.tabId });
   } catch (error) {
-    ElMessage.error(toErrorMessage(error));
+    routeError.value = toErrorMessage(error);
+  } finally {
+    working.value = false;
   }
 }
 
-async function focusCollectorRow(row: CollectorRow): Promise<void> {
-  try {
-    await store.switchCollector({ slot: row.slot, platform: row.platform });
-  } catch (error) {
-    ElMessage.error(toErrorMessage(error));
-  }
-}
+watch(
+  [
+    () => route.query.platform,
+    () => route.query.account,
+    () => route.query.new,
+    () => route.query.tab,
+    () => store.ready,
+    () => store.authenticated,
+    () => store.accountsLoaded,
+    () => store.preview.tabs.length
+  ],
+  () => {
+    void syncRoutePreview();
+  },
+  { immediate: true }
+);
 </script>
 
 <template>
-  <div class="stack">
-    <section class="card connection-card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title">后台连接</h2>
-          <p class="card-subtitle">登录凭证由主进程使用 safeStorage 加密保存，不进入页面。</p>
-        </div>
-        <el-tag :type="store.auth?.authenticated ? 'success' : 'info'" effect="light">
-          {{ store.auth?.authenticated ? "已登录" : "未登录" }}
-        </el-tag>
+  <div class="account-page">
+    <section v-if="!store.authenticated" class="account-welcome card">
+      <div class="welcome-icon">
+        <el-icon><Connection /></el-icon>
       </div>
-      <div class="field-row">
-        <span class="field-label">服务器</span>
-        <el-select
-          v-model="serverUrl"
-          class="server-select"
-          filterable
-          allow-create
-          default-first-option
-          placeholder="选择或输入服务器地址"
-        >
-          <el-option
-            v-for="option in SERVER_OPTIONS"
-            :key="option.value"
-            :label="`${option.label} · ${option.value}`"
-            :value="option.value"
-          />
-        </el-select>
-        <el-button
-          type="primary"
-          :loading="store.busy"
-          :disabled="busy || !serverUrl.trim()"
-          @click="handleLogin"
-        >
-          <el-icon><Connection /></el-icon>
-          打开浏览器登录
-        </el-button>
-        <el-button :disabled="busy" @click="handleTestConnection">测试连接</el-button>
-        <el-button
-          :disabled="busy || (!store.auth?.authenticated && !store.auth?.tokenAvailable)"
-          @click="handleLogout"
-        >
-          <el-icon><SwitchButton /></el-icon>
-          退出登录
-        </el-button>
-      </div>
-      <div class="connection-meta">
-        <span class="mono">{{ store.auth?.serverUrl || store.settings?.serverUrl }}</span>
-        <span>{{ store.auth?.message || store.connectedLabel }}</span>
-        <span v-if="store.auth?.permissionDenied" class="permission-hint">
-          当前账号缺少自动发布工具权限，Token 仍保持有效。
-        </span>
-      </div>
+      <h2>先连接管理后台</h2>
+      <p>账号列表与登录态检测来自服务器，平台页面使用本机加密 Cookie；请先在设置页完成连接。</p>
+      <RouterLink class="welcome-action" to="/settings">前往设置连接后台</RouterLink>
     </section>
 
-    <div class="page-grid">
-      <div class="stack">
-        <section class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">账号授权窗口</h2>
-              <p class="card-subtitle">
-                每个窗口使用独立的内存 Session，支持 1～5 个账号并行登录。
-              </p>
-            </div>
-            <div class="actions">
-              <span class="field-label">窗口数量</span>
-              <el-input-number v-model="slotCount" :min="1" :max="5" size="small" />
-              <el-button
-                type="primary"
-                :loading="busy"
-                :disabled="busy || !store.authenticated"
-                @click="handleOpenCollector"
-              >
-                <el-icon><User /></el-icon>
-                添加账号
-              </el-button>
-              <el-button
-                :disabled="busy || !store.collector.open"
-                @click="handleCloseCollector"
-              >
-                关闭浏览器
-              </el-button>
-            </div>
-          </div>
+    <section v-else-if="routeError" class="account-state card">
+      <div class="state-icon state-icon-warning">!</div>
+      <h2>账号页面未打开</h2>
+      <p>{{ routeError }}</p>
+      <el-button type="primary" @click="retryPreview">重新尝试</el-button>
+    </section>
 
-          <div class="collector-stage" :class="{ empty: !store.collector.open }">
-            <template v-if="store.collector.open">
-              <div class="collector-overlay">
-                <el-button
-                  v-for="slot in store.collector.slots"
-                  :key="slot.slot"
-                  size="small"
-                  :type="activeSlot?.slot === slot.slot ? 'primary' : 'default'"
-                  @click="selectSlot(slot.slot)"
-                >
-                  {{ slot.label }}
-                </el-button>
-                <span class="overlay-divider" />
-                <el-button
-                  v-for="state in activeSlot?.platforms || []"
-                  :key="state.platform"
-                  size="small"
-                  :type="store.collector.activePlatform === state.platform ? 'primary' : 'default'"
-                  @click="selectPlatform(state.platform)"
-                >
-                  {{ state.label }}
-                </el-button>
-              </div>
-              <CollectorCanvas />
-            </template>
-            <div v-else>
-              <strong>尚未打开授权窗口</strong>
-              <span>选择窗口数量后点击“添加账号”，或直接授权指定平台。</span>
-            </div>
-          </div>
-
-          <div class="collector-stats">
-            <div class="metric">
-              <span>授权窗口</span>
-              <strong>{{ store.collector.slots.length }}</strong>
-            </div>
-            <div class="metric">
-              <span>可上传平台</span>
-              <strong>{{ readyCount }}</strong>
-            </div>
-            <div class="metric">
-              <span>本轮已上传</span>
-              <strong>{{ uploadedCount }}</strong>
-            </div>
-            <div class="metric">
-              <span>服务器账号</span>
-              <strong>{{ store.accounts.length }}</strong>
-            </div>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">平台授权</h2>
-              <p class="card-subtitle">
-                支持单独打开知乎、微博、小红书登录页；小红书必须读取昵称和 UID 才可上传。
-              </p>
-            </div>
-          </div>
-          <div class="platform-grid">
-            <div v-for="platform in PLATFORMS" :key="platform" class="platform-card">
-              <div class="platform-card-header">
-                <PlatformBadge :platform="platform" />
-                <el-tag :type="platformStatusType(platform)" size="small">
-                  {{ platformStatusLabel(platform) }}
-                </el-tag>
-              </div>
-              <p>{{ PLATFORM_META[platform].loginUrl }}</p>
-              <el-button
-                size="small"
-                :disabled="busy || !store.authenticated"
-                @click="handlePlatformLogin(platform)"
-              >
-                授权 / 添加账号
-              </el-button>
-            </div>
-          </div>
-          <div class="actions action-row">
-            <el-button
-              type="primary"
-              :disabled="busy || !store.collector.open"
-              :loading="uploading"
-              @click="handleUpload"
-            >
-              <el-icon><Upload /></el-icon>
-              上传 Cookie
-            </el-button>
-            <el-button :disabled="busy || !store.authenticated" @click="handleValidate">
-              检测有效性
-            </el-button>
-            <el-button
-              :disabled="busy || !store.collector.open"
-              @click="handleRefreshStatus"
-            >
-              <el-icon><Refresh /></el-icon>
-              刷新状态
-            </el-button>
-            <el-button :disabled="busy || !store.authenticated" @click="handleRefreshAccounts">
-              刷新账号
-            </el-button>
-            <el-button :disabled="busy || !reloginAccount" @click="handleRelogin">
-              重新登录
-            </el-button>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Cookie 状态</h2>
-              <p class="card-subtitle">
-                后台每 2 秒只读检测一次；刷新状态会跳转平台首页补齐缺失 Cookie。
-              </p>
-            </div>
-          </div>
-          <el-table :data="collectorRows" row-key="key" size="small">
-            <el-table-column prop="source" label="来源" width="100" />
-            <el-table-column prop="nickname" label="账号" min-width="130" />
-            <el-table-column label="平台" width="100">
-              <template #default="{ row }">
-                <PlatformBadge :platform="row.platform" />
-              </template>
-            </el-table-column>
-            <el-table-column label="状态" width="110">
-              <template #default="{ row }">
-                <el-tag :type="statusType(row.status)" size="small">
-                  {{ statusLabel(row.status) }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column prop="message" label="说明" min-width="240" show-overflow-tooltip />
-            <el-table-column label="操作" width="82" fixed="right">
-              <template #default="{ row }">
-                <el-button link type="primary" @click="focusCollectorRow(row)">查看</el-button>
-              </template>
-            </el-table-column>
-            <template #empty>
-              <div class="empty-hint">暂无采集状态，请打开账号授权窗口</div>
-            </template>
-          </el-table>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">服务器账号</h2>
-              <p class="card-subtitle">
-                选择账号后可单独检测有效性；只有失效账号允许重新登录并覆盖服务器 Cookie。
-              </p>
-            </div>
-            <el-tag type="info" effect="plain">{{ store.accounts.length }} 个账号</el-tag>
-          </div>
-          <el-table
-            :data="store.accounts"
-            row-key="id"
-            size="small"
-            @selection-change="handleAccountSelection"
-          >
-            <el-table-column type="selection" width="44" />
-            <el-table-column label="平台" width="100">
-              <template #default="{ row }">
-                <PlatformBadge :platform="row.platform" />
-              </template>
-            </el-table-column>
-            <el-table-column prop="nickname" label="账号" min-width="150" />
-            <el-table-column prop="uid" label="UID" min-width="120">
-              <template #default="{ row }">{{ row.uid || "—" }}</template>
-            </el-table-column>
-            <el-table-column label="状态" width="96">
-              <template #default="{ row }">
-                <el-tag :type="accountStatusType(row)" size="small">
-                  {{ accountStatusLabel(row) }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="说明" min-width="260" show-overflow-tooltip>
-              <template #default="{ row }">{{ accountMessage(row) }}</template>
-            </el-table-column>
-            <el-table-column label="操作" width="96" fixed="right">
-              <template #default="{ row }">
-                <el-button
-                  link
-                  type="primary"
-                  :disabled="store.validations[row.id]?.valid !== false || busy"
-                  @click="reloginRow(row)"
-                >
-                  重新登录
-                </el-button>
-              </template>
-            </el-table-column>
-            <template #empty>
-              <div class="empty-hint">
-                {{ store.authenticated ? "服务器暂无授权账号" : "请先登录后台" }}
-              </div>
-            </template>
-          </el-table>
-        </section>
+    <section
+      v-else-if="(store.previewLoading || working || pendingOpen) && !activeTab"
+      class="account-state card"
+    >
+      <div class="state-loader">
+        <el-icon class="is-loading"><Loading /></el-icon>
       </div>
+      <h2>正在打开账号页面</h2>
+      <p>{{ stateMessage }}</p>
+    </section>
 
-      <LogPanel
-        :logs="store.logs"
-        title="操作日志"
-        subtitle="采集、上传和登录摘要；完整日志写入本地文件"
-      />
-    </div>
+    <section v-else-if="!hasTabs" class="account-welcome card">
+      <div class="welcome-logos">
+        <PlatformLogo
+          v-for="platform in PLATFORMS"
+          :key="platform"
+          :platform="platform"
+          :size="26"
+        />
+      </div>
+      <div class="welcome-icon">
+        <el-icon><UserFilled /></el-icon>
+      </div>
+      <h2>从左侧打开一个账号</h2>
+      <p>
+        点击账号会在顶部新增标签页；已打开的账号会保留，可在标签之间直接切换。
+        点击每个平台旁的 + 可新增账号。
+      </p>
+    </section>
+
+    <section v-else-if="activeTab?.phase === 'error'" class="account-state card">
+      <div class="state-icon state-icon-warning">!</div>
+      <h2>平台页面加载失败</h2>
+      <p>{{ activeTab.message || "当前标签页加载失败，请重新尝试。" }}</p>
+      <el-button type="primary" :loading="working" @click="retryPreview">
+        重新加载
+      </el-button>
+    </section>
+
+    <section v-else class="preview-shell">
+      <template v-if="browserReady">
+        <div v-if="previewNotice" class="preview-notice">
+          {{ previewNotice }}
+        </div>
+        <div class="preview-body">
+          <PreviewCanvas />
+        </div>
+        <PreviewScrollbar
+          :tab-id="activeTab?.tabId"
+          :hidden="store.previewHidden"
+        />
+      </template>
+      <div v-else class="state-loader-panel">
+        <div class="state-loader">
+          <el-icon class="is-loading"><Loading /></el-icon>
+        </div>
+        <h2>正在打开账号页面</h2>
+        <p>{{ stateMessage }}</p>
+        <el-button :loading="working" @click="retryPreview">
+          <el-icon><Refresh /></el-icon>
+          重新加载
+        </el-button>
+      </div>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.server-select {
-  width: min(480px, 48vw);
+.account-page {
+  height: 100%;
+  min-height: 0;
 }
 
-.connection-meta {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin-top: 14px;
-  padding: 11px 13px;
-  border-radius: 12px;
-  background: var(--color-surface-soft);
-  color: var(--color-muted);
-  font-size: 11px;
-  line-height: 1.6;
-}
-
-.permission-hint {
-  color: var(--color-warning);
-}
-
-.collector-stage.empty {
+.account-welcome,
+.account-state {
   display: grid;
-  place-items: center;
+  justify-items: center;
   align-content: center;
-  gap: 6px;
+  gap: 9px;
+  height: 100%;
+  min-height: 420px;
+  padding: 40px;
   text-align: center;
 }
 
-.collector-stage.empty strong {
-  font-size: 15px;
+.account-welcome h2,
+.account-state h2 {
+  margin: 4px 0 0;
+  font-size: 20px;
 }
 
-.collector-stage.empty span {
+.account-welcome p,
+.account-state p {
+  max-width: 590px;
+  margin: 0;
   color: var(--color-muted);
   font-size: 12px;
+  line-height: 1.75;
 }
 
-.overlay-divider {
-  width: 1px;
-  height: 20px;
-  background: var(--color-border);
-  margin: 0 2px;
-}
-
-.collector-stats {
+.welcome-icon,
+.state-loader {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 14px;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-size: 22px;
 }
 
-.collector-stats .metric {
-  background: var(--color-surface-soft);
+.state-loader .el-icon {
+  font-size: 22px;
 }
 
-.action-row {
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--color-border);
+.welcome-logos {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 4px;
 }
 
-@media (max-width: 980px) {
-  .collector-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.welcome-action {
+  margin-top: 8px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  background: var(--color-primary);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
 
-  .server-select {
-    width: 100%;
-  }
+.welcome-action:hover {
+  filter: brightness(1.04);
+}
+
+.state-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  font-size: 19px;
+  font-weight: 800;
+}
+
+.state-icon-warning {
+  background: #fff5e7;
+  color: var(--color-warning);
+}
+
+.preview-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid rgba(227, 232, 242, 0.92);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-card);
+}
+
+.preview-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 18%, rgba(65, 117, 246, 0.08), transparent 34%),
+    #f8faff;
+}
+
+.preview-notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #f1e2c7;
+  background: #fff9ee;
+  color: #875d1d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.preview-notice::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--color-warning);
+  content: "";
+}
+
+.state-loader-panel {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 9px;
+  height: 100%;
+  padding: 34px;
+  text-align: center;
+}
+
+.state-loader-panel h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.state-loader-panel p {
+  max-width: 560px;
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.7;
 }
 </style>

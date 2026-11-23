@@ -2,14 +2,20 @@
 import { computed } from "vue";
 import type { LogEvent } from "@shared/contracts";
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   logs: LogEvent[];
   title?: string;
   subtitle?: string;
   limit?: number;
-}>();
+  embedded?: boolean;
+  hideHeader?: boolean;
+}>(), {
+  limit: 80,
+  embedded: false,
+  hideHeader: false
+});
 
-const rows = computed(() => props.logs.slice(-(props.limit || 80)).reverse());
+const rows = computed(() => props.logs.slice(-props.limit).reverse());
 
 function timeText(value: string): string {
   const date = new Date(value);
@@ -20,8 +26,8 @@ function timeText(value: string): string {
 </script>
 
 <template>
-  <section class="card log-panel">
-    <div class="card-header">
+  <section class="log-panel" :class="{ card: !embedded, embedded }">
+    <div v-if="!hideHeader" class="card-header">
       <div>
         <h2 class="card-title">{{ title || "操作日志" }}</h2>
         <p class="card-subtitle">{{ subtitle || "仅展示运营可理解的摘要，完整日志写入本地文件" }}</p>

@@ -6,7 +6,8 @@ import {
   Delete,
   FolderOpened,
   InfoFilled,
-  Lock
+  Lock,
+  SwitchButton
 } from "@element-plus/icons-vue";
 import { APP_NAME, APP_VERSION, SERVER_OPTIONS } from "@shared/constants";
 import type { DataDirectoryKey, PublishEngine } from "@shared/contracts";
@@ -21,12 +22,12 @@ interface DirectoryItem {
 
 const store = useAppStore();
 const serverUrl = ref(store.settings?.serverUrl || "");
-const defaultSlots = ref(store.settings?.defaultSlots || 1);
 const engine = ref<PublishEngine>(store.settings?.publishEngine || "api");
 const validateInterval = ref(store.settings?.accountValidateIntervalMinutes || 60);
 const metricHour = ref(store.settings?.metricHour || 12);
 const saving = ref(false);
 const testing = ref(false);
+const loginBusy = ref(false);
 const switchingEngine = ref(false);
 
 const directories: DirectoryItem[] = [
@@ -34,7 +35,11 @@ const directories: DirectoryItem[] = [
   { key: "settings", label: "设置文件", description: "settings.json 中的非敏感配置" },
   { key: "logs", label: "日志目录", description: "滚动日志，敏感字段已脱敏" },
   { key: "screenshots", label: "失败截图", description: "平台发布失败时自动保存" },
-  { key: "secure", label: "安全存储目录", description: "仅存放 safeStorage 加密后的 Token" },
+  {
+    key: "secure",
+    label: "安全存储目录",
+    description: "存放 safeStorage 加密后的 Token 与平台 Cookie 缓存"
+  },
   { key: "cache", label: "缓存目录", description: "浏览器缓存和临时文件" }
 ];
 
@@ -45,7 +50,6 @@ watch(
       return;
     }
     serverUrl.value = value.serverUrl;
-    defaultSlots.value = value.defaultSlots;
     engine.value = value.publishEngine;
     validateInterval.value = value.accountValidateIntervalMinutes;
     metricHour.value = value.metricHour;
@@ -62,7 +66,6 @@ async function saveSettings(): Promise<void> {
     await store.updateSettings({
       serverUrl: serverUrl.value.trim(),
       publishEngine: engine.value,
-      defaultSlots: defaultSlots.value,
       accountValidateIntervalMinutes: validateInterval.value,
       metricHour: metricHour.value
     });
@@ -85,6 +88,48 @@ async function handleEngineChange(value: string | number | boolean): Promise<voi
     ElMessage.error(toErrorMessage(error));
   } finally {
     switchingEngine.value = false;
+  }
+}
+
+async function handleLogin(): Promise<void> {
+  const target = serverUrl.value.trim();
+  if (!target) {
+    ElMessage.warning("请选择或输入服务器地址");
+    return;
+  }
+  loginBusy.value = true;
+  try {
+    await store.login(target);
+    ElMessage.success("后台登录成功");
+  } catch (error) {
+    ElMessage.error(toErrorMessage(error));
+  } finally {
+    loginBusy.value = false;
+  }
+}
+
+async function handleLogout(): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      "退出后将清除本地加密 Token、SSO 浏览器会话和本机 Cookie 缓存；服务器账号与已上传 Cookie 不受影响。是否继续？",
+      "退出后台登录",
+      {
+        type: "warning",
+        confirmButtonText: "退出登录",
+        cancelButtonText: "取消"
+      }
+    );
+  } catch {
+    return;
+  }
+  loginBusy.value = true;
+  try {
+    await store.logout();
+    ElMessage.success("已退出后台登录");
+  } catch (error) {
+    ElMessage.error(toErrorMessage(error));
+  } finally {
+    loginBusy.value = false;
   }
 }
 
@@ -121,7 +166,7 @@ async function openDirectory(key: DataDirectoryKey): Promise<void> {
 async function clearAuth(): Promise<void> {
   try {
     await ElMessageBox.confirm(
-      "将清除本地加密 Token 与 SSO 浏览器会话，下次使用需要重新登录后台。平台账号 Cookie 不受影响。是否继续？",
+      "将清除本地加密 Token、SSO 浏览器会话与本机 Cookie 缓存，下次使用需要重新登录后台。服务器账号与已上传 Cookie 不受影响。是否继续？",
       "清空后台登录",
       { type: "warning", confirmButtonText: "清空登录", cancelButtonText: "取消" }
     );
@@ -168,11 +213,34 @@ async function clearAuth(): Promise<void> {
             :value="option.value"
           />
         </el-select>
-        <el-button :loading="testing" :disabled="saving" @click="handleTestConnection">
+        <el-button
+          type="primary"
+          :loading="loginBusy"
+          :disabled="saving || testing || !serverUrl.trim()"
+          @click="handleLogin"
+        >
+          <el-icon><Connection /></el-icon>
+          打开浏览器登录
+        </el-button>
+        <el-button
+          :loading="testing"
+          :disabled="saving || loginBusy"
+          @click="handleTestConnection"
+        >
           <el-icon><Connection /></el-icon>
           测试连接
         </el-button>
-        <RouterLink class="plain-link" to="/accounts">前往账号授权登录</RouterLink>
+        <el-button
+          :disabled="
+            saving ||
+            loginBusy ||
+            (!store.auth?.authenticated && !store.auth?.tokenAvailable)
+          "
+          @click="handleLogout"
+        >
+          <el-icon><SwitchButton /></el-icon>
+          退出登录
+        </el-button>
       </div>
       <div class="settings-note">
         <span class="mono">{{ store.auth?.serverUrl || store.settings?.serverUrl }}</span>
@@ -192,11 +260,6 @@ async function clearAuth(): Promise<void> {
       </div>
       <div class="form-grid">
         <div class="form-item">
-          <strong>默认窗口数量</strong>
-          <p>打开账号授权窗口时默认使用的独立 Session 数量。</p>
-          <el-input-number v-model="defaultSlots" :min="1" :max="5" />
-        </div>
-        <div class="form-item">
           <strong>发布方式</strong>
           <p>知乎与微博可选接口或 DOM；小红书始终使用可见浏览器 DOM。</p>
           <el-radio-group
@@ -210,7 +273,7 @@ async function clearAuth(): Promise<void> {
         </div>
         <div class="form-item">
           <strong>账号有效性检测间隔</strong>
-          <p>登录后按该间隔检测服务器 Cookie，范围 5～1440 分钟。</p>
+          <p>登录后按该间隔检测已推送至服务器的 Cookie，范围 5～1440 分钟。</p>
           <el-input-number v-model="validateInterval" :min="5" :max="1440" :step="15" />
         </div>
         <div class="form-item">
@@ -248,15 +311,15 @@ async function clearAuth(): Promise<void> {
           <div>
             <h2 class="card-title">安全与登录</h2>
             <p class="card-subtitle">
-              JWT 使用 Electron safeStorage 加密；Cookie 只在主进程任务内存中存在。
+              JWT 与平台 Cookie 均使用 Electron safeStorage 加密保存在本机，仅在主进程使用。
             </p>
           </div>
           <el-icon class="section-icon"><Lock /></el-icon>
         </div>
         <div class="security-panel">
           <p>
-            清空操作会删除本地加密 Token 与 SSO 持久会话，但不会删除服务器账号和已经上传的平台
-            Cookie。
+            清空操作会删除本地加密 Token、SSO 持久会话和本机 Cookie 缓存，但不会删除服务器账号和
+            已经上传的平台 Cookie。
           </p>
           <el-button
             type="danger"
@@ -311,17 +374,6 @@ async function clearAuth(): Promise<void> {
 
 .server-input {
   width: min(480px, 48vw);
-}
-
-.plain-link {
-  color: var(--color-primary);
-  font-size: 12px;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.plain-link:hover {
-  text-decoration: underline;
 }
 
 .settings-note {

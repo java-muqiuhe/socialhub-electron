@@ -94,10 +94,16 @@ export class PublishRunner {
   ): Promise<PublishRunOutcome> {
     const taskWindow = await TaskWindow.create({
       partition,
-      visible: true,
+      visible: false,
       width: 1280,
       height: 900,
-      title: `玑珐AI发布中心 - ${item.platform === "xiaohongshu" ? "小红书" : item.platform === "zhihu" ? "知乎" : "微博"}发布`
+      title: `玑珐AI发布中心 - ${
+        item.platform === "xiaohongshu"
+          ? "小红书"
+          : item.platform === "zhihu"
+            ? "知乎"
+            : "微博"
+      }发布`
     });
     try {
       await taskWindow.initialize();

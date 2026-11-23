@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useAppStore } from "../stores/app";
 
 const store = useAppStore();
+const activeTab = computed(() => store.activePreviewTab);
 const host = ref<HTMLElement | null>(null);
 let resizeObserver: ResizeObserver | null = null;
 let ticker: number | undefined;
 let lastBounds = "";
 
 function syncBounds() {
+  if (store.previewHidden) {
+    if (lastBounds !== "hidden") {
+      lastBounds = "hidden";
+      void store.setPreviewBounds({ x: 0, y: 0, width: 0, height: 0 });
+    }
+    return;
+  }
   const element = host.value;
   if (!element) {
     return;
@@ -21,7 +29,7 @@ function syncBounds() {
     return;
   }
   lastBounds = payload;
-  void store.setCollectorBounds({
+  void store.setPreviewBounds({
     x: Math.round(rect.left),
     y: Math.round(rect.top),
     width,
@@ -31,7 +39,7 @@ function syncBounds() {
 
 function clearBounds() {
   lastBounds = "";
-  void store.setCollectorBounds({ x: 0, y: 0, width: 0, height: 0 });
+  void store.setPreviewBounds({ x: 0, y: 0, width: 0, height: 0 });
 }
 
 onMounted(() => {
@@ -56,13 +64,20 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => store.collector.activeSlot + ":" + store.collector.activePlatform,
+  () => `${activeTab.value?.tabId || ""}:${activeTab.value?.sessionId || ""}`,
   () => {
     window.setTimeout(syncBounds, 40);
+  }
+);
+
+watch(
+  () => store.previewHidden,
+  () => {
+    syncBounds();
   }
 );
 </script>
 
 <template>
-  <div ref="host" class="collector-canvas" />
+  <div ref="host" class="preview-canvas" />
 </template>

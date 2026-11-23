@@ -85,7 +85,7 @@ export const SSO_REDIRECTS = {
 
 export const PARTITIONS = {
   auth: "persist:socialhub-auth",
-  collector: (collectorId: string) => `collector-${collectorId}`,
+  preview: (sessionId: string) => `preview-${sessionId}`,
   publish: (itemId: string) => `publish-${itemId}`,
   metric: (accountId: string, runId: string) => `metric-${accountId}-${runId}`
 } as const;
@@ -109,15 +109,21 @@ export const IPC = {
   accounts: {
     list: "accounts:list",
     validate: "accounts:validate",
+    uploadCachedCookies: "accounts:upload-cookies",
+    accountSaved: "accounts:account-saved",
     validationChanged: "accounts:validation-changed",
-    openCollector: "accounts:collector:open",
-    openPlatformLogin: "accounts:collector:open-platform",
-    inspectCollector: "accounts:collector:inspect",
-    uploadReadyCookies: "accounts:collector:upload",
-    closeCollector: "accounts:collector:close",
-    setCollectorBounds: "accounts:collector:bounds",
-    switchCollector: "accounts:collector:switch",
-    changed: "accounts:collector:changed"
+    previewAccount: "accounts:preview:account",
+    previewLogin: "accounts:preview:login",
+    activatePreviewTab: "accounts:preview:activate",
+    reorderPreviewTabs: "accounts:preview:reorder",
+    reloadPreview: "accounts:preview:reload",
+    closePreviewTab: "accounts:preview:close-tab",
+    setPreviewBounds: "accounts:preview:bounds",
+    getPreviewScroll: "accounts:preview:scroll-state",
+    scrollPreview: "accounts:preview:scroll",
+    setPreviewZoom: "accounts:preview:zoom",
+    closePreview: "accounts:preview:close",
+    previewChanged: "accounts:preview:changed"
   },
   publish: {
     listQueue: "publish:queue",
@@ -144,5 +150,3 @@ export const IPC = {
     event: "logs:event"
   }
 } as const;
-
-export const COLLECTOR_BOUNDS_EVENT = "collector:bounds";

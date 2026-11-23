@@ -1,11 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { BrowserWindow, session, type Session, type WebContents } from "electron";
+import {
+  BrowserWindow,
+  clipboard,
+  ClipboardItem,
+  session,
+  type Session,
+  type WebContents
+} from "electron";
 import {
   clearSessionPartition,
   configureBrowserSession,
   isAllowedPlatformUrl,
   openExternalIfHttp
 } from "./session-utils";
+import { withTimeout } from "./async-utils";
 import type { Platform } from "@shared/constants";
 
 export interface TaskWindowOptions {
@@ -63,6 +71,7 @@ export class TaskWindow {
       }
       return { action: "deny" };
     });
+    await window.loadURL("about:blank");
     return new TaskWindow(window, targetSession);
   }
 
@@ -71,6 +80,14 @@ export class TaskWindow {
   }
 
   async initialize(): Promise<void> {
+    await withTimeout(
+      this.initializeDebugger(),
+      20_000,
+      "初始化平台浏览器超时"
+    );
+  }
+
+  private async initializeDebugger(): Promise<void> {
     await this.ensureDebugger();
     await this.webContents.debugger.sendCommand("Page.enable");
     await this.webContents.debugger.sendCommand("Emulation.setTimezoneOverride", {
@@ -97,7 +114,11 @@ export class TaskWindow {
     action: () => Promise<void>,
     timeoutMs = 90_000
   ): Promise<NetworkResponse> {
-    await this.ensureDebugger();
+    await withTimeout(
+      this.ensureDebugger(),
+      15_000,
+      "连接平台浏览器调试协议超时"
+    );
     const pending = new Map<string, { url: string; status: number }>();
     let cleanup = () => undefined;
     const waiter = new Promise<NetworkResponse>((resolve, reject) => {
@@ -160,14 +181,24 @@ export class TaskWindow {
       };
       this.webContents.debugger.on("message", messageHandler);
     });
+    const actionPromise = Promise.resolve().then(action);
     try {
-      await action();
+      return await Promise.race([
+        waiter,
+        actionPromise.then(
+          () => new Promise<never>(() => undefined),
+          (error) => {
+            cleanup();
+            throw error;
+          }
+        )
+      ]);
     } catch (error) {
       cleanup();
-      waiter.catch(() => undefined);
       throw error;
+    } finally {
+      void actionPromise.catch(() => undefined);
     }
-    return waiter;
   }
 
   async captureScreenshot(directory: string, prefix: string): Promise<string | undefined> {
@@ -182,11 +213,17 @@ export class TaskWindow {
     }
   }
 
-  async setFileInputFiles(selectors: string[], files: string[]): Promise<boolean> {
+  async setFileInputFiles(
+    selectors: string[],
+    files: string[],
+    timeoutMs = 0
+  ): Promise<boolean> {
     await this.ensureDebugger();
     await this.webContents.debugger.sendCommand("DOM.enable");
-    const evaluated = (await this.webContents.debugger.sendCommand("Runtime.evaluate", {
-      expression: `
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (true) {
+      const evaluated = (await this.webContents.debugger.sendCommand("Runtime.evaluate", {
+        expression: `
 (() => {
   const selectors = ${JSON.stringify(selectors)};
   const visit = (root, predicate) => {
@@ -206,26 +243,37 @@ export class TaskWindow {
   return visit(document);
 })()
 `,
-      objectGroup: "socialhub-upload",
-      includeCommandLineAPI: false,
-      silent: true,
-      returnByValue: false
-    })) as { result?: { objectId?: string } };
-    const objectId = evaluated.result?.objectId;
-    if (!objectId) {
-      return false;
+        objectGroup: "socialhub-upload",
+        includeCommandLineAPI: false,
+        silent: true,
+        returnByValue: false
+      })) as { result?: { objectId?: string } };
+      const objectId = evaluated.result?.objectId;
+      if (objectId) {
+        try {
+          const described = (await this.webContents.debugger.sendCommand("DOM.describeNode", {
+            objectId
+          })) as { node?: { backendNodeId?: number } };
+          const backendNodeId = described.node?.backendNodeId;
+          if (backendNodeId) {
+            await this.webContents.debugger.sendCommand("DOM.setFileInputFiles", {
+              files,
+              backendNodeId
+            });
+            await this.webContents.debugger
+              .sendCommand("Runtime.releaseObjectGroup", { objectGroup: "socialhub-upload" })
+              .catch(() => undefined);
+            return true;
+          }
+        } catch {
+          // 页面重渲染后节点可能已失效，继续轮询新的文件控件。
+        }
+      }
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await wait(400);
     }
-    const node = (await this.webContents.debugger.sendCommand("DOM.requestNode", {
-      objectId
-    })) as { nodeId?: number };
-    if (!node.nodeId) {
-      return false;
-    }
-    await this.webContents.debugger.sendCommand("DOM.setFileInputFiles", {
-      files,
-      nodeId: node.nodeId
-    });
-    return true;
   }
 
   async waitForSelector(
@@ -274,7 +322,21 @@ export class TaskWindow {
   }
 
   async insertText(selector: string, text: string): Promise<void> {
-    const script = `
+    const expected = normalizeEditableText(text).slice(0, 16);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const focused = await this.focusEditable(selector);
+      if (!focused) {
+        throw new Error(`未找到可输入元素：${selector}`);
+      }
+      await this.ensureDebugger();
+      await this.webContents.debugger.sendCommand("Input.insertText", { text });
+      await wait(350);
+      const actual = await this.readEditableText(selector);
+      if (!expected || normalizeEditableText(actual).includes(expected)) {
+        return;
+      }
+    }
+    const fallbackScript = `
 (() => {
   const deepQuery = (targetSelector) => {
     const visit = (root) => {
@@ -316,18 +378,56 @@ export class TaskWindow {
   return false;
 })()
 `;
-    const result = await this.webContents.executeJavaScript(script, true);
+    const result = await this.webContents.executeJavaScript(fallbackScript, true);
     if (!result) {
       throw new Error(`未找到可输入元素：${selector}`);
+    }
+    await wait(300);
+    const actual = await this.readEditableText(selector);
+    if (expected && !normalizeEditableText(actual).includes(expected)) {
+      throw new Error(`输入内容未生效：${selector}`);
     }
   }
 
   async insertHtml(selector: string, html: string): Promise<void> {
-    const script = `
+    if (!(await this.focusEditable(selector))) {
+      throw new Error(`未找到富文本编辑器：${selector}`);
+    }
+    await this.clearFocusedEditable();
+    const plainText = htmlToPlainText(html);
+    const previous = await clipboard.read().catch(() => []);
+    await clipboard.write([
+      new ClipboardItem({
+        "text/plain": new Blob([plainText], { type: "text/plain" }),
+        "text/html": new Blob([html], { type: "text/html" })
+      })
+    ]);
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await this.sendPasteShortcut();
+        await wait(attempt === 0 ? 800 : 1200);
+        if ((await this.readEditableText(selector)).trim()) {
+          return;
+        }
+      }
+      throw new Error(`富文本粘贴未生效：${selector}`);
+    } finally {
+      if (previous.length) {
+        await clipboard.write(previous).catch(() => undefined);
+      } else {
+        clipboard.clear();
+      }
+    }
+  }
+
+  async readEditableText(selector: string): Promise<string> {
+    return String(
+      (await this.webContents.executeJavaScript(
+        `
 (() => {
-  const deepQuery = (selector) => {
+  const deepQuery = (targetSelector) => {
     const visit = (root) => {
-      const found = root.querySelector?.(selector);
+      const found = root.querySelector?.(targetSelector);
       if (found) return found;
       if (!root.querySelectorAll) return null;
       for (const element of root.querySelectorAll("*")) {
@@ -340,49 +440,101 @@ export class TaskWindow {
     return visit(document);
   };
   const element = deepQuery(${JSON.stringify(selector)});
-  if (!element || !element.isContentEditable) return false;
-  element.focus();
-  const selection = window.getSelection();
-  const range = document.createRange();
-  range.selectNodeContents(element);
-  range.deleteContents();
-  selection?.removeAllRanges();
-  selection?.addRange(range);
-  let inserted = false;
-  try {
-    inserted = document.execCommand("insertHTML", false, ${JSON.stringify(html)});
-  } catch {
-    inserted = false;
-  }
-  if (!inserted || !(element.innerText || "").trim()) {
-    element.innerHTML = ${JSON.stringify(html)};
-  }
-  element.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
-  element.dispatchEvent(new Event("change", { bubbles: true }));
-  return true;
+  if (!element) return "";
+  return String(element.value ?? element.innerText ?? element.textContent ?? "");
 })()
-`;
-    const result = await this.webContents.executeJavaScript(script, true);
-    if (!result) {
-      throw new Error(`未找到富文本编辑器：${selector}`);
-    }
+`,
+        true
+      )) ?? ""
+    );
   }
 
-  async pressEnter(): Promise<void> {
+  private async focusEditable(selector: string): Promise<boolean> {
+    const focused = await this.webContents.executeJavaScript(
+      `
+(() => {
+  const deepQuery = (targetSelector) => {
+    const visit = (root) => {
+      const found = root.querySelector?.(targetSelector);
+      if (found) return found;
+      if (!root.querySelectorAll) return null;
+      for (const element of root.querySelectorAll("*")) {
+        if (!element.shadowRoot) continue;
+        const nested = visit(element.shadowRoot);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    return visit(document);
+  };
+  const element = deepQuery(${JSON.stringify(selector)});
+  if (!element) return false;
+  element.focus();
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    element.select();
+    return true;
+  }
+  if (element.isContentEditable) {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    return true;
+  }
+  return false;
+})()
+`,
+      true
+    );
+    return Boolean(focused);
+  }
+
+  private async clearFocusedEditable(): Promise<void> {
     await this.ensureDebugger();
+    await this.dispatchShortcut("a", "KeyA", 65);
+    await this.dispatchKey("Backspace", "Backspace", 8);
+    await wait(200);
+  }
+
+  private async sendPasteShortcut(): Promise<void> {
+    await this.ensureDebugger();
+    await this.dispatchShortcut("v", "KeyV", 86);
+  }
+
+  private async dispatchShortcut(key: string, code: string, virtualKeyCode: number): Promise<void> {
     await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      key: "Enter",
-      code: "Enter",
-      windowsVirtualKeyCode: 13,
-      nativeVirtualKeyCode: 13
+      type: "rawKeyDown",
+      key,
+      code,
+      windowsVirtualKeyCode: virtualKeyCode,
+      nativeVirtualKeyCode: virtualKeyCode,
+      modifiers: 2
     });
     await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
       type: "keyUp",
-      key: "Enter",
-      code: "Enter",
-      windowsVirtualKeyCode: 13,
-      nativeVirtualKeyCode: 13
+      key,
+      code,
+      windowsVirtualKeyCode: virtualKeyCode,
+      nativeVirtualKeyCode: virtualKeyCode,
+      modifiers: 2
+    });
+  }
+
+  private async dispatchKey(key: string, code: string, virtualKeyCode: number): Promise<void> {
+    await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+      type: "rawKeyDown",
+      key,
+      code,
+      windowsVirtualKeyCode: virtualKeyCode,
+      nativeVirtualKeyCode: virtualKeyCode
+    });
+    await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+      type: "keyUp",
+      key,
+      code,
+      windowsVirtualKeyCode: virtualKeyCode,
+      nativeVirtualKeyCode: virtualKeyCode
     });
   }
 
@@ -407,7 +559,10 @@ export class TaskWindow {
   );
   for (const name of names) {
     const target = candidates.find((element) => {
-      const text = (element.innerText || element.textContent || "").replace(/\\s+/g, " ").trim();
+      const text = (element.innerText || element.textContent || "")
+        .replace(/[\\u200b-\\u200d\\ufeff]/g, "")
+        .replace(/\\s+/g, " ")
+        .trim();
       const disabled = element.disabled || element.getAttribute("aria-disabled") === "true";
       if (text !== name || disabled) return false;
       const rect = element.getBoundingClientRect();
@@ -432,6 +587,14 @@ export class TaskWindow {
   }
 
   async close(): Promise<void> {
+    await withTimeout(
+      this.closeInternal(),
+      15_000,
+      "关闭平台浏览器超时"
+    ).catch(() => undefined);
+  }
+
+  private async closeInternal(): Promise<void> {
     if (this.debuggerAttached && !this.webContents.isDestroyed()) {
       try {
         await this.webContents.debugger.sendCommand("Network.disable");
@@ -491,6 +654,27 @@ export class TaskWindow {
 
 export function newTaskPartition(prefix: string): string {
   return `${prefix}-${randomUUID()}`;
+}
+
+function normalizeEditableText(value: string): string {
+  return String(value || "")
+    .replace(/[\u200b-\u200d\ufeff]/g, "")
+    .replace(/\s+/g, "")
+    .trim();
+}
+
+function htmlToPlainText(html: string): string {
+  return String(html || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|h[1-6]|li|blockquote)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
 }
 
 function wait(ms: number): Promise<void> {

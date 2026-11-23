@@ -9,6 +9,7 @@ import {
   writePlatformCookies
 } from "./session-utils";
 import { TaskWindow, newTaskPartition } from "./task-window";
+import { withTimeout } from "./async-utils";
 import { session } from "electron";
 import { randomUUID } from "node:crypto";
 
@@ -22,6 +23,8 @@ export class MetricRunner {
     if (task.platform === "weibo") {
       return this.collectWeibo(task, onProgress);
     }
+    const label = task.platform === "zhihu" ? "知乎" : "小红书";
+    onProgress?.(`${label}：正在准备采集浏览器…`);
     const partition = newTaskPartition(PARTITIONS.metric(task.accountId, randomUUID()));
     const taskWindow = await TaskWindow.create({
       partition,
@@ -30,7 +33,12 @@ export class MetricRunner {
     });
     try {
       await taskWindow.initialize();
-      await writePlatformCookies(taskWindow.session, task.platform, task.cookies);
+      await withTimeout(
+        writePlatformCookies(taskWindow.session, task.platform, task.cookies),
+        15_000,
+        `${label}：注入登录 Cookie 超时`
+      );
+      onProgress?.(`${label}：登录态已注入，开始读取阅读量…`);
       if (task.platform === "zhihu") {
         return await this.collectZhihu(taskWindow, task, onProgress);
       }
@@ -46,6 +54,7 @@ export class MetricRunner {
     onProgress?: (message: string) => void
   ): Promise<Array<{ itemId: string; readCount: number | null }>> {
     const records: MetricRecord[] = [];
+    onProgress?.("知乎：正在加载创作者中心…");
     let expectedOffset = 0;
     const predicate = (url: string) => {
       try {
@@ -132,10 +141,13 @@ export class MetricRunner {
             }
           },
           () => taskWindow.navigate(url, "xiaohongshu"),
-          90_000
+          60_000
         );
         records.push(...xiaohongshuRecords(response.json));
-      } catch {
+      } catch (error) {
+        onProgress?.(
+          `小红书：第 ${index + 1}/${total} 篇读取失败，已跳过：${errorMessage(error)}`
+        );
         continue;
       }
     }
@@ -298,4 +310,8 @@ function asNumber(value: unknown): number | null {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

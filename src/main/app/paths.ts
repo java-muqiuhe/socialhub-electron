@@ -10,6 +10,7 @@ export interface AppPaths {
   cache: string;
   settings: string;
   session: string;
+  accountCookies: string;
 }
 
 export function resolveAppPaths(): AppPaths {
@@ -21,7 +22,8 @@ export function resolveAppPaths(): AppPaths {
     screenshots: join(data, "screenshots"),
     cache: join(data, "cache"),
     settings: join(data, "settings.json"),
-    session: join(data, "secure", "session.bin")
+    session: join(data, "secure", "session.bin"),
+    accountCookies: join(data, "secure", "account-cookies.bin")
   };
 }
 

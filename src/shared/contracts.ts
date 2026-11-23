@@ -49,77 +49,98 @@ export interface AccountValidation {
   message: string;
 }
 
-export type CollectorPlatformStatus =
-  | "waiting"
-  | "partial"
-  | "ready"
-  | "uploading"
-  | "uploaded"
-  | "session_destroyed"
-  | "closed";
+export type AccountPreviewMode = "profile" | "login";
 
-export interface CollectorPlatformState {
-  platform: Platform;
-  label: string;
-  status: CollectorPlatformStatus;
-  ready: boolean;
-  missing: string[];
-  foundKeys: string[];
+export type AccountPreviewPhase =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "login_required"
+  | "syncing"
+  | "error";
+
+export interface AccountPreviewTab {
+  tabId: string;
+  sessionId?: string;
+  accountId?: string;
+  platform?: Platform;
   nickname?: string;
   uid?: string;
+  mode?: AccountPreviewMode;
+  phase: AccountPreviewPhase;
   url?: string;
   message?: string;
-}
-
-export interface CollectorSlot {
-  slot: number;
-  label: string;
-  platforms: CollectorPlatformState[];
-}
-
-export interface CollectorSnapshot {
-  open: boolean;
-  collectorId?: string;
-  activeSlot?: number;
-  activePlatform?: Platform;
-  slots: CollectorSlot[];
   updatedAt: string;
 }
 
-export interface CollectorOpenInput {
-  slots: number;
-  platforms?: Platform[];
+export interface AccountPreviewWorkspace {
+  activeTabId?: string;
+  tabs: AccountPreviewTab[];
+  updatedAt: string;
 }
 
-export interface CollectorSwitchInput {
-  slot: number;
-  platform: Platform;
-}
-
-export interface CollectorBounds {
+export interface AccountPreviewBounds {
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
-export interface CookieUploadItem {
-  slot: number;
-  label: string;
-  platform: Platform;
-  success: boolean;
-  message: string;
-  nickname?: string;
-  uid?: string;
-  accountId?: string;
+export interface AccountPreviewScrollState {
+  scrollLeft: number;
+  scrollWidth: number;
+  clientWidth: number;
+  zoomFactor: number;
+  zoomMode: AccountPreviewZoomMode;
 }
 
-export interface CookieUploadSummary {
+export interface AccountPreviewScrollInput {
+  tabId?: string;
+  scrollLeft: number;
+}
+
+export type AccountPreviewZoomMode = "fit" | "manual";
+
+export interface AccountPreviewZoomInput {
+  tabId?: string;
+  mode: AccountPreviewZoomMode;
+  zoomFactor?: number;
+}
+
+export interface AccountPreviewOpenInput {
+  account: ServerAccount;
+}
+
+export interface AccountPreviewLoginInput {
+  platform: Platform;
+  account?: ServerAccount;
+}
+
+export interface AccountPreviewTabInput {
+  tabId: string;
+}
+
+export interface AccountPreviewReorderInput {
+  tabIds: string[];
+}
+
+export interface AccountPreviewReloadInput {
+  tabId?: string;
+}
+
+export interface AccountCookieUploadItem {
+  accountId?: string;
+  platform: Platform;
+  nickname?: string;
+  success: boolean;
+  message: string;
+}
+
+export interface AccountCookieUploadSummary {
   total: number;
   successCount: number;
   failedCount: number;
-  items: CookieUploadItem[];
-  accounts: ServerAccount[];
+  items: AccountCookieUploadItem[];
   message: string;
 }
 
@@ -262,17 +283,20 @@ export interface SocialHubApi {
   accounts: {
     list(input?: { platform?: Platform }): Promise<ServerAccount[]>;
     validate(input?: { accountIds?: string[] }): Promise<AccountValidation[]>;
-    openCollector(input: CollectorOpenInput): Promise<CollectorSnapshot>;
-    openPlatformLogin(input: {
-      platform: Platform;
-      expectedAccount?: ServerAccount;
-    }): Promise<void>;
-    inspectCollector(input?: { refresh?: boolean }): Promise<CollectorSnapshot>;
-    uploadReadyCookies(): Promise<CookieUploadSummary>;
-    closeCollector(): Promise<void>;
-    setCollectorBounds(bounds: CollectorBounds): Promise<void>;
-    switchCollector(input: CollectorSwitchInput): Promise<CollectorSnapshot>;
-    onCollectorChanged(handler: (snapshot: CollectorSnapshot) => void): Unsubscribe;
+    uploadCachedCookies(): Promise<AccountCookieUploadSummary>;
+    previewAccount(input: AccountPreviewOpenInput): Promise<AccountPreviewWorkspace>;
+    previewLogin(input: AccountPreviewLoginInput): Promise<AccountPreviewWorkspace>;
+    activatePreviewTab(input: AccountPreviewTabInput): Promise<AccountPreviewWorkspace>;
+    reorderPreviewTabs(input: AccountPreviewReorderInput): Promise<AccountPreviewWorkspace>;
+    reloadPreview(input?: AccountPreviewReloadInput): Promise<AccountPreviewWorkspace>;
+    closePreviewTab(input: AccountPreviewTabInput): Promise<AccountPreviewWorkspace>;
+    setPreviewBounds(bounds: AccountPreviewBounds): Promise<void>;
+    getPreviewScroll(input?: AccountPreviewTabInput): Promise<AccountPreviewScrollState>;
+    scrollPreview(input: AccountPreviewScrollInput): Promise<AccountPreviewScrollState>;
+    setPreviewZoom(input: AccountPreviewZoomInput): Promise<AccountPreviewScrollState>;
+    closePreview(): Promise<AccountPreviewWorkspace>;
+    onPreviewChanged(handler: (workspace: AccountPreviewWorkspace) => void): Unsubscribe;
+    onAccountSaved(handler: (account: ServerAccount) => void): Unsubscribe;
     onValidationChanged(handler: (results: AccountValidation[]) => void): Unsubscribe;
   };
   publish: {

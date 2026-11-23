@@ -1,12 +1,16 @@
 import { IPC } from "@shared/constants";
 import type {
-  CollectorBounds,
-  CollectorOpenInput,
-  CollectorSwitchInput,
+  AccountPreviewBounds,
+  AccountPreviewLoginInput,
+  AccountPreviewOpenInput,
+  AccountPreviewReloadInput,
+  AccountPreviewReorderInput,
+  AccountPreviewScrollInput,
+  AccountPreviewTabInput,
+  AccountPreviewZoomInput,
   IpcErrorEnvelope,
   PublishEngine
 } from "@shared/contracts";
-import type { Platform } from "@shared/constants";
 import { serializeError } from "@shared/errors";
 import { ipcMain, shell } from "electron";
 import type { AccountService } from "../services/account-service";
@@ -15,7 +19,6 @@ import type { AuthService } from "../services/auth-service";
 import type { MetricService } from "../services/metric-service";
 import type { PublishService } from "../services/publish-service";
 import type { SettingsService } from "../services/settings-service";
-import { AppError } from "@shared/errors";
 
 interface Services {
   auth: AuthService;
@@ -51,7 +54,10 @@ export function registerIpc(services: Services): void {
   handle<{ serverUrl: string }, unknown>(IPC.auth.testConnection, (input) =>
     services.auth.testConnection(input)
   );
-  handle<void, void>(IPC.auth.logout, () => services.auth.logout());
+  handle<void, void>(IPC.auth.logout, async () => {
+    await services.accounts.clearCachedCookies();
+    await services.auth.logout();
+  });
 
   handle<{ platform?: "zhihu" | "weibo" | "xiaohongshu" } | undefined, unknown>(
     IPC.accounts.list,
@@ -61,37 +67,48 @@ export function registerIpc(services: Services): void {
     IPC.accounts.validate,
     (input) => services.accounts.validate(input?.accountIds)
   );
-  handle<CollectorOpenInput, unknown>(IPC.accounts.openCollector, (input) =>
-    services.accounts.openCollector(input)
+  handle<void, unknown>(IPC.accounts.uploadCachedCookies, () =>
+    services.accounts.uploadCachedCookies()
   );
-  handle<{ platform: Platform; expectedAccount?: unknown }, void>(
-    IPC.accounts.openPlatformLogin,
-    async (input) => {
-      if (services.publish.isRunning()) {
-        throw new AppError(
-          "VALIDATION_FAILED",
-          "发布任务执行中，暂不能重新登录平台账号，请等待任务完成"
-        );
-      }
-      await services.accounts.openPlatformLogin(
-        input.platform,
-        input.expectedAccount as Parameters<AccountService["openPlatformLogin"]>[1]
-      );
-    }
+  handle<AccountPreviewOpenInput, unknown>(IPC.accounts.previewAccount, (input) =>
+    services.accounts.previewAccount(input)
   );
-  handle<{ refresh?: boolean } | undefined, unknown>(
-    IPC.accounts.inspectCollector,
-    (input) => services.accounts.inspect(Boolean(input?.refresh))
+  handle<AccountPreviewLoginInput, unknown>(IPC.accounts.previewLogin, (input) =>
+    services.accounts.previewLogin(input)
   );
-  handle<void, unknown>(IPC.accounts.uploadReadyCookies, () =>
-    services.accounts.uploadReadyCookies()
+  handle<AccountPreviewTabInput, unknown>(
+    IPC.accounts.activatePreviewTab,
+    (input) => services.accounts.activatePreviewTab(input)
   );
-  handle<void, void>(IPC.accounts.closeCollector, () => services.accounts.closeCollector());
-  handle<CollectorBounds, void>(IPC.accounts.setCollectorBounds, (bounds) => {
-    services.accounts.setCollectorBounds(bounds);
+  handle<AccountPreviewReorderInput, unknown>(
+    IPC.accounts.reorderPreviewTabs,
+    (input) => services.accounts.reorderPreviewTabs(input)
+  );
+  handle<AccountPreviewReloadInput | undefined, unknown>(
+    IPC.accounts.reloadPreview,
+    (input) => services.accounts.reloadPreview(input)
+  );
+  handle<AccountPreviewTabInput, unknown>(
+    IPC.accounts.closePreviewTab,
+    (input) => services.accounts.closePreviewTab(input)
+  );
+  handle<AccountPreviewBounds, void>(IPC.accounts.setPreviewBounds, (bounds) => {
+    services.accounts.setPreviewBounds(bounds);
   });
-  handle<CollectorSwitchInput, unknown>(IPC.accounts.switchCollector, (input) =>
-    services.accounts.switchCollector(input)
+  handle<AccountPreviewTabInput | undefined, unknown>(
+    IPC.accounts.getPreviewScroll,
+    (input) => services.accounts.getPreviewScroll(input?.tabId)
+  );
+  handle<AccountPreviewScrollInput, unknown>(
+    IPC.accounts.scrollPreview,
+    (input) => services.accounts.scrollPreview(input)
+  );
+  handle<AccountPreviewZoomInput, unknown>(
+    IPC.accounts.setPreviewZoom,
+    (input) => services.accounts.setPreviewZoom(input)
+  );
+  handle<void, unknown>(IPC.accounts.closePreview, () =>
+    services.accounts.closePreview()
   );
 
   handle<void, unknown>(IPC.publish.listQueue, () => services.publish.listQueue());
@@ -124,5 +141,8 @@ export function registerIpc(services: Services): void {
       throw new Error(error);
     }
   });
-  handle<void, void>(IPC.settings.clearAuth, () => services.auth.logout());
+  handle<void, void>(IPC.settings.clearAuth, async () => {
+    await services.accounts.clearCachedCookies();
+    await services.auth.logout();
+  });
 }

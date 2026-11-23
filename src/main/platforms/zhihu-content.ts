@@ -75,7 +75,7 @@ export async function buildZhihuHtml(
   }
 
   const parts: string[] = [];
-  if (note.title) {
+  if (note.title && source !== "answer") {
     parts.push(note.title.trim());
   }
   if (note.body) {

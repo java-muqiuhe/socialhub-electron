@@ -2,7 +2,7 @@ import type { RawPublishQueueItem } from "../services/api-client";
 import type { TaskWindow } from "../browser/task-window";
 import { downloadMaterialToTemp } from "./material";
 import { PlatformHttp } from "./http";
-import { buildZhihuHtml } from "./zhihu-content";
+import { buildZhihuHtml, plainTextLength } from "./zhihu-content";
 import { resolveLinkCard, resolveOutcome as resolveZhihuOutcome, uploadImageByUrl } from "./zhihu";
 import {
   appendWeiboTopic,
@@ -111,6 +111,24 @@ async function publishZhihuDom(input: DomPublishInput): Promise<DomPublishResult
     },
     async (url, title) => resolveLinkCard(http, url, title)
   );
+  const expectedLength = plainTextLength(html);
+  if (isAnswer) {
+    input.onProgress?.("正在打开知乎问题页…");
+    await input.taskWindow.navigate(
+      `https://www.zhihu.com/question/${encodeURIComponent(questionId)}`,
+      "zhihu"
+    );
+    const editorSelector = await openZhihuAnswerEditor(input.taskWindow);
+    await input.taskWindow.insertHtml(editorSelector, html);
+    await assertZhihuEditorContent(input.taskWindow, editorSelector, expectedLength, "写入回答后", html);
+    return submitZhihu(input, {
+      isAnswer: true,
+      questionId,
+      publishButtons: ["发布回答"],
+      confirmButtons: ["确认发布", "确定", "发布"]
+    });
+  }
+
   const title = (input.item.note.title || input.item.taskTitle || "无标题").trim().slice(0, 100);
   input.onProgress?.("正在打开知乎文章编辑器…");
   await input.taskWindow.navigate("https://zhuanlan.zhihu.com/write", "zhihu");
@@ -118,36 +136,164 @@ async function publishZhihuDom(input: DomPublishInput): Promise<DomPublishResult
   await input.taskWindow.insertText(titleSelector, title);
   const editorSelector = await input.taskWindow.waitForSelector(ZHIHU_EDITOR_SELECTORS);
   await input.taskWindow.insertHtml(editorSelector, html);
-  await wait(800);
+  await assertZhihuEditorContent(input.taskWindow, editorSelector, expectedLength, "写入正文后", html);
   await uploadZhihuCover(input);
-  if (isAnswer) {
-    await selectZhihuQuestion(input, questionId);
-    await wait(800);
-    const editorText = await executeJavaScriptWithTimeout<string>(
-      input.taskWindow.webContents,
-      `(() => {
-        const element = document.querySelector(${JSON.stringify(editorSelector)});
-        return element ? String(element.innerText || "") : "";
-      })()`,
-      5_000
-    );
-    if (!String(editorText || "").replace(/\s+/g, "")) {
-      throw new Error("知乎正文在选择投稿问题后被清空，请重试");
+  await assertZhihuEditorContent(input.taskWindow, editorSelector, expectedLength, "上传封面后", html);
+  return submitZhihu(input, {
+    isAnswer: false,
+    questionId,
+    publishButtons: ["发布"],
+    confirmButtons: ["确认发布"]
+  });
+}
+
+async function openZhihuAnswerEditor(taskWindow: TaskWindow): Promise<string> {
+  const editorSelectors = ['div.public-DraftEditor-content[contenteditable="true"]'];
+  const alreadyOpen = await executeJavaScriptWithTimeout<boolean>(
+    taskWindow.webContents,
+    `
+(() => {
+  const visible = (element) => {
+    if (!element) return false;
+    const rect = element.getBoundingClientRect();
+    const style = window.getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+  };
+  const editorReady = Array.from(
+    document.querySelectorAll('div.public-DraftEditor-content[contenteditable="true"]')
+  ).some(visible);
+  const publishReady = Array.from(document.querySelectorAll("button")).some(
+    (element) =>
+      visible(element) &&
+      String(element.innerText || element.textContent || "")
+        .replace(/[\\u200b-\\u200d\\ufeff]/g, "")
+        .replace(/\\s+/g, "") === "发布回答"
+  );
+  return editorReady && publishReady;
+})()
+`,
+    3_000
+  );
+  if (!alreadyOpen) {
+    const clicked = await taskWindow.clickButtonByText(["写回答", "编辑回答", "继续回答"], 10_000);
+    if (!clicked) {
+      const fallback = await executeJavaScriptWithTimeout<boolean>(
+        taskWindow.webContents,
+        `
+(() => {
+  const button = document.querySelector("button.WriteAnswerButton");
+  if (!button) return false;
+  button.click();
+  return true;
+})()
+`,
+        3_000
+      );
+      if (!fallback) {
+        throw new AppError("VALIDATION_FAILED", "未找到知乎“写回答”按钮");
+      }
+    }
+    await wait(1_000);
+  }
+  return taskWindow.waitForSelector(editorSelectors, { timeoutMs: 20_000 });
+}
+
+async function assertZhihuEditorContent(
+  taskWindow: TaskWindow,
+  editorSelector: string,
+  expectedLength: number,
+  stage: string,
+  html?: string
+): Promise<void> {
+  if (await waitZhihuEditorContent(taskWindow, editorSelector, expectedLength)) {
+    return;
+  }
+  if (html) {
+    // 知乎编辑器使用 Draft.js，DOM 写入可能只显示在页面上但未进入编辑器状态，重新走可信粘贴。
+    await taskWindow.insertHtml(editorSelector, html);
+    if (await waitZhihuEditorContent(taskWindow, editorSelector, expectedLength)) {
+      return;
     }
   }
+  const state = await readZhihuEditorState(taskWindow, editorSelector);
+  throw new AppError(
+    "VALIDATION_FAILED",
+    `知乎正文在${stage}未被编辑器识别（字数：${state.wordCount}，可见文本：${state.preview || "空"}），请重试`
+  );
+}
 
-  input.onProgress?.("正在提交知乎文章…");
+async function waitZhihuEditorContent(
+  taskWindow: TaskWindow,
+  editorSelector: string,
+  expectedLength: number
+): Promise<boolean> {
+  const required = Math.min(Math.max(expectedLength, 1), 20);
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const state = await readZhihuEditorState(taskWindow, editorSelector);
+    if (state.textLength >= required && state.wordCount >= required) {
+      return true;
+    }
+    await wait(300);
+  }
+  return false;
+}
+
+async function readZhihuEditorState(
+  taskWindow: TaskWindow,
+  editorSelector: string
+): Promise<{ textLength: number; wordCount: number; preview: string }> {
+  const state = await executeJavaScriptWithTimeout<{
+    textLength?: number;
+    wordCount?: number;
+    preview?: string;
+  }>(
+    taskWindow.webContents,
+    `
+(() => {
+  const element = document.querySelector(${JSON.stringify(editorSelector)});
+  const text = element ? String(element.innerText || "") : "";
+  const bodyText = String(document.body ? document.body.innerText : "");
+  const match = /字数[：:]\\s*(\\d+)/.exec(bodyText);
+  return {
+    textLength: text.replace(/\\s+/g, "").length,
+    wordCount: match ? Number(match[1]) : 0,
+    preview: text.trim().slice(0, 40)
+  };
+})()
+`,
+    5_000
+  );
+  return {
+    textLength: Number(state?.textLength) || 0,
+    wordCount: Number(state?.wordCount) || 0,
+    preview: String(state?.preview || "")
+  };
+}
+
+async function submitZhihu(
+  input: DomPublishInput,
+  options: {
+    isAnswer: boolean;
+    questionId: string;
+    publishButtons: string[];
+    confirmButtons: string[];
+  }
+): Promise<DomPublishResult> {
+  const { isAnswer, questionId } = options;
+  input.onProgress?.(isAnswer ? "正在提交知乎回答…" : "正在提交知乎文章…");
   let responsePayload: Record<string, unknown> | undefined;
   try {
     const response = await input.taskWindow.waitForResponse(
       (url) => url.includes("/api/v4/content/publish") || url.includes("/api/v4/answers"),
       async () => {
-        const clicked = await input.taskWindow.clickButtonByText(["发布"], 20_000);
+        const clicked = await input.taskWindow.clickButtonByText(options.publishButtons, 30_000);
         if (!clicked) {
-          throw new Error("未找到知乎文章发布按钮");
+          throw new Error(isAnswer ? "未找到知乎回答发布按钮" : "未找到知乎文章发布按钮");
         }
         await wait(800);
-        await input.taskWindow.clickButtonByText(["确认发布"], 2_000);
+        if (options.confirmButtons.length) {
+          await input.taskWindow.clickButtonByText(options.confirmButtons, 2_000);
+        }
       },
       90_000
     );
@@ -182,232 +328,12 @@ async function publishZhihuDom(input: DomPublishInput): Promise<DomPublishResult
     }
     throw new AppError(
       "WRITE_BACK_FAILED",
-      "知乎发布已提交，但未获取到文章链接，请到创作中心核对"
+      isAnswer
+        ? "知乎回答已提交，但未获取到回答链接，请到创作中心核对"
+        : "知乎发布已提交，但未获取到文章链接，请到创作中心核对"
     );
   }
   return outcome;
-}
-
-async function selectZhihuQuestion(input: DomPublishInput, questionId: string): Promise<void> {
-  const questionTitle = String(input.item.note.questionTitle || "").trim();
-  if (!questionTitle && !questionId) {
-    throw new AppError("VALIDATION_FAILED", "知乎回答缺少问题信息");
-  }
-  input.onProgress?.("正在选择知乎投稿问题…");
-  await openZhihuQuestionPicker(input.taskWindow);
-  const searchSelector = await input.taskWindow
-    .waitForSelector(
-      [
-        'input[placeholder*="搜索问题"]',
-        'input[placeholder*="搜索"]',
-        'input[placeholder*="问题"]',
-        'input[type="search"]'
-      ],
-      { timeoutMs: 8_000 }
-    )
-    .catch(() => undefined);
-  const keywords = uniqueKeywords(questionTitle);
-  if (!keywords.length && questionId) {
-    keywords.push(questionId);
-  }
-  for (const keyword of keywords) {
-    if (searchSelector) {
-      await input.taskWindow.insertText(searchSelector, keyword);
-      await wait(800);
-      const searched = await submitZhihuQuestionSearch(input.taskWindow);
-      if (!searched) {
-        await input.taskWindow.pressEnter();
-      }
-      await wait(1_200);
-    }
-    if (await clickZhihuQuestionOption(input.taskWindow, keyword)) {
-      if (await waitZhihuQuestionSelected(input.taskWindow)) {
-        await input.taskWindow.clickButtonByText(["确定", "完成"], 3_000);
-        return;
-      }
-    }
-    await input.taskWindow.clickButtonByText(["我知道了", "知道了"], 800);
-  }
-  throw new AppError(
-    "VALIDATION_FAILED",
-    `未在“投稿至问题”列表中找到问题：${questionTitle || questionId}`
-  );
-}
-
-async function submitZhihuQuestionSearch(taskWindow: TaskWindow): Promise<boolean> {
-  const clicked = await executeJavaScriptWithTimeout<boolean>(
-    taskWindow.webContents,
-    `
-(() => {
-  const normalize = (value) => String(value || "").replace(/\\s+/g, "").trim();
-  const visible = (element) => {
-    if (!element) return false;
-    const rect = element.getBoundingClientRect();
-    const style = window.getComputedStyle(element);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
-  };
-  const roots = [];
-  const visit = (root) => {
-    roots.push(root);
-    if (!root.querySelectorAll) return;
-    for (const element of root.querySelectorAll("*")) {
-      if (element.shadowRoot) visit(element.shadowRoot);
-    }
-  };
-  visit(document);
-  const inputs = roots.flatMap((root) =>
-    Array.from(root.querySelectorAll?.("input, textarea, [role='searchbox']") || [])
-  );
-  const input = inputs.find((element) => {
-    if (!visible(element)) return false;
-    const placeholder = normalize(element.getAttribute("placeholder"));
-    const type = String(element.getAttribute("type") || "").toLowerCase();
-    return type === "search" || placeholder.includes("搜索") || placeholder.includes("问题");
-  });
-  if (!input) return false;
-  const clickSearchButton = (root) => {
-    const candidates = Array.from(root.querySelectorAll?.('button,[role="button"],span,div') || []);
-    for (const element of candidates) {
-      if (!visible(element)) continue;
-      if (element.disabled || element.getAttribute("aria-disabled") === "true") continue;
-      if (normalize(element.innerText || element.textContent) !== "搜索") continue;
-      element.click();
-      return true;
-    }
-    return false;
-  };
-  let container = input.parentElement;
-  for (let depth = 0; depth < 6 && container; depth += 1, container = container.parentElement) {
-    if (clickSearchButton(container)) return true;
-  }
-  return clickSearchButton(document);
-})()
-`,
-    5_000
-  );
-  return Boolean(clicked);
-}
-
-async function openZhihuQuestionPicker(taskWindow: TaskWindow): Promise<void> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    await taskWindow.clickButtonByText(["我知道了", "知道了"], 800);
-    const alreadyOpen = await executeJavaScriptWithTimeout<boolean>(
-      taskWindow.webContents,
-      `Boolean(document.querySelector('input[placeholder*="搜索问题"], input[placeholder*="搜索"], input[placeholder*="问题"]'))`,
-      3_000
-    );
-    if (alreadyOpen) {
-      return;
-    }
-    const opened = await executeJavaScriptWithTimeout<boolean>(
-      taskWindow.webContents,
-      `
-(() => {
-  const normalize = (value) => String(value || "").replace(/\\s+/g, "").trim();
-  const visible = (element) => {
-    if (!element) return false;
-    const rect = element.getBoundingClientRect();
-    const style = window.getComputedStyle(element);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
-  };
-  const labels = Array.from(document.querySelectorAll("span,div,label,p"))
-    .filter((element) => visible(element) && normalize(element.innerText || element.textContent) === "投稿至问题");
-  for (const label of labels) {
-    let row = label;
-    for (let depth = 0; depth < 5 && row; depth += 1, row = row.parentElement) {
-      const control = row.querySelector('[role="combobox"], input, .Select, .ant-select');
-      if (control && visible(control)) {
-        control.click();
-        return true;
-      }
-    }
-    label.click();
-    return true;
-  }
-  return false;
-})()
-`,
-      5_000
-    );
-    if (opened) {
-      await wait(1_000);
-      await taskWindow.clickButtonByText(["我知道了", "知道了"], 800);
-      const searchInput = await executeJavaScriptWithTimeout<boolean>(
-        taskWindow.webContents,
-        `Boolean(document.querySelector('input[placeholder*="搜索问题"], input[placeholder*="搜索"], input[placeholder*="问题"]'))`,
-        3_000
-      );
-      if (searchInput) {
-        return;
-      }
-    }
-  }
-  throw new AppError("VALIDATION_FAILED", "无法打开知乎“投稿至问题”选择框");
-}
-
-async function clickZhihuQuestionOption(
-  taskWindow: TaskWindow,
-  keyword: string
-): Promise<boolean> {
-  const result = await executeJavaScriptWithTimeout<boolean>(
-    taskWindow.webContents,
-    `
-(() => {
-  const normalize = (value) => String(value || "")
-    .replace(/\\s+/g, "")
-    .replace(/[？?！!。.,，:：]+/g, "");
-  const expected = normalize(${JSON.stringify(keyword)});
-  if (!expected) return false;
-  const visible = (element) => {
-    if (!element) return false;
-    const rect = element.getBoundingClientRect();
-    const style = window.getComputedStyle(element);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
-  };
-  const candidates = Array.from(document.querySelectorAll('button,[role="button"],span,a,div'))
-    .filter((element) => visible(element) && normalize(element.innerText || element.textContent) === "选择");
-  for (const button of candidates) {
-    if (button.disabled || button.getAttribute("aria-disabled") === "true") continue;
-    let row = button;
-    for (let depth = 0; depth < 8 && row; depth += 1, row = row.parentElement) {
-      if (normalize(row.innerText || row.textContent).includes(expected)) {
-        button.click();
-        return true;
-      }
-    }
-  }
-  return false;
-})()
-`,
-    5_000
-  );
-  return Boolean(result);
-}
-
-async function waitZhihuQuestionSelected(taskWindow: TaskWindow): Promise<boolean> {
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    const selected = await executeJavaScriptWithTimeout<boolean>(
-      taskWindow.webContents,
-      `
-(() => {
-  const text = String(document.body ? document.body.innerText : "");
-  const match = /已选择\\s*(\\d+)\\s*个/.exec(text);
-  return Boolean(match && Number(match[1]) > 0);
-})()
-`,
-      3_000
-    );
-    if (selected) {
-      return true;
-    }
-    await wait(300);
-  }
-  return false;
-}
-
-function uniqueKeywords(title: string): string[] {
-  const values = [title.trim(), title.trim().replace(/[？?！!。.!]+$/g, "")];
-  return [...new Set(values.filter(Boolean))];
 }
 
 async function uploadZhihuCover(input: DomPublishInput): Promise<void> {
@@ -446,8 +372,14 @@ async function publishWeiboDom(input: DomPublishInput): Promise<DomPublishResult
   const editorSelector = await input.taskWindow.waitForSelector(WEIBO_EDITOR_SELECTORS, {
     timeoutMs: 45_000
   });
+  // 微博首页先渲染骨架，React 完成水合后可能覆盖过早写入的输入值。
+  await wait(1_200);
   const content = appendWeiboTopic(buildWeiboApiContent(input.item), weiboTopics(input.item));
   await input.taskWindow.insertText(editorSelector, content);
+  await wait(800);
+  if (!(await input.taskWindow.readEditableText(editorSelector)).trim()) {
+    await input.taskWindow.insertText(editorSelector, content);
+  }
   const files: string[] = [];
   const noteType = String(input.item.noteType || input.item.note.noteType || "image_text").toLowerCase();
   if (noteType === "video") {
@@ -477,11 +409,23 @@ async function publishWeiboDom(input: DomPublishInput): Promise<DomPublishResult
     }
   }
   if (files.length) {
-    const uploaded = await input.taskWindow.setFileInputFiles(['input[type="file"]'], files);
+    const uploaded = await input.taskWindow.setFileInputFiles(
+      ['input[type="file"]'],
+      files,
+      20_000
+    );
     if (!uploaded) {
       throw new Error("未找到微博文件上传控件");
     }
-    await wait(noteType === "video" ? 5_000 : 2_000);
+    await wait(noteType === "video" ? 8_000 : 5_000);
+    if (!(await input.taskWindow.readEditableText(editorSelector)).trim()) {
+      input.onProgress?.("微博正文被页面清空，正在重新写入…");
+      await input.taskWindow.insertText(editorSelector, content);
+      await wait(800);
+    }
+  }
+  if (!(await input.taskWindow.readEditableText(editorSelector)).trim()) {
+    throw new AppError("VALIDATION_FAILED", "微博正文未写入编辑器，请重试");
   }
   input.onProgress?.("正在提交微博动态…");
   let payload: Record<string, unknown> | undefined;
@@ -489,7 +433,10 @@ async function publishWeiboDom(input: DomPublishInput): Promise<DomPublishResult
     const response = await input.taskWindow.waitForResponse(
       (url) => url.includes("/ajax/statuses/update") || url.includes("/ajax/statuses/longtext"),
       async () => {
-        const clicked = await input.taskWindow.clickButtonByText(["发送", "发布"], 20_000);
+        const clicked = await input.taskWindow.clickButtonByText(
+          ["发送", "发布"],
+          noteType === "video" ? 90_000 : 60_000
+        );
         if (!clicked) {
           throw new Error("未找到微博发送按钮");
         }

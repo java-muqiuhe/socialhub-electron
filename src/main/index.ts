@@ -2,9 +2,10 @@ import { APP_NAME, IPC, PARTITIONS } from "@shared/constants";
 import { app, BrowserWindow, crashReporter, net, safeStorage, session, shell } from "electron";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { CollectorManager } from "./browser/collector-manager";
+import { AccountPreviewManager } from "./browser/account-preview-manager";
 import { registerIpc } from "./app/ipc";
 import { ensureAppPaths, resolveAppPaths } from "./app/paths";
+import { AccountCookieStore } from "./services/account-cookie-store";
 import { AccountService } from "./services/account-service";
 import { ApiClient } from "./services/api-client";
 import { ArticleService } from "./services/article-service";
@@ -78,12 +79,13 @@ async function bootstrap(): Promise<void> {
   await settings.load();
   const codec = createSecretCodec();
   const sessionStore = new SessionStore(paths.session, codec);
+  const accountCookieStore = new AccountCookieStore(paths.accountCookies, codec);
   const migration = new MigrationService(settings, sessionStore, logger);
   await migration.run();
   await settings.load();
 
-  const collector = new CollectorManager(() => mainWindow, (snapshot) => {
-    send(IPC.accounts.changed, snapshot);
+  const preview = new AccountPreviewManager(() => mainWindow, (snapshot) => {
+    send(IPC.accounts.previewChanged, snapshot);
   });
   const auth = new AuthService(
     sessionStore,
@@ -99,7 +101,7 @@ async function bootstrap(): Promise<void> {
         onUnauthorized
       })
   );
-  const accounts = new AccountService(auth, collector, logger);
+  const accounts = new AccountService(auth, preview, accountCookieStore, logger);
   const publish = new PublishService(auth, settings, logger, {
     screenshots: paths.screenshots,
     dataDirectory: paths.data
@@ -109,6 +111,9 @@ async function bootstrap(): Promise<void> {
 
   registerIpc({ auth, accounts, publish, metrics, articles, settings });
   auth.onChanged((status) => send(IPC.auth.changed, status));
+  accounts.onAccountSaved((account) =>
+    send(IPC.accounts.accountSaved, account)
+  );
   accounts.onValidationChanged((results) =>
     send(IPC.accounts.validationChanged, results)
   );
@@ -119,7 +124,7 @@ async function bootstrap(): Promise<void> {
   applySessionPolicy();
   mainWindow = createMainWindow();
   mainWindow.on("closed", () => {
-    void accounts.closeCollector().catch(() => undefined);
+    void accounts.closePreview().catch(() => undefined);
     mainWindow = null;
   });
 
@@ -242,7 +247,7 @@ async function gracefulCleanup(
   cleanupInProgress = true;
   scheduler.stop();
   accounts.stop();
-  await accounts.closeCollector().catch(() => undefined);
+  await accounts.closePreview().catch(() => undefined);
   try {
     await session.fromPartition(PARTITIONS.auth).clearCache();
   } catch {

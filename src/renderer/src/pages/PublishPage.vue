@@ -4,7 +4,6 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { DataLine, Promotion, Refresh, VideoPlay } from "@element-plus/icons-vue";
 import type { PublishQueueItem } from "@shared/contracts";
 import { formatCountdown, formatPlanTime, isDue, parsePlanTime } from "@shared/schedule";
-import LogPanel from "../components/LogPanel.vue";
 import PlatformBadge from "../components/PlatformBadge.vue";
 import { useAppStore } from "../stores/app";
 import { toErrorMessage } from "../utils/errors";
@@ -22,9 +21,6 @@ const dueCount = computed(
 const upcomingCount = computed(() => store.queue.length - dueCount.value);
 const engineLabel = computed(() =>
   store.settings?.publishEngine === "dom" ? "DOM 点击发布" : "平台接口发布"
-);
-const executionLogs = computed(() =>
-  store.logs.filter((item) => item.scope === "publish" || item.scope === "metrics")
 );
 
 function planTime(item: PublishQueueItem): string {
@@ -331,13 +327,6 @@ onBeforeUnmount(() => {
           </el-table>
         </section>
       </div>
-
-      <LogPanel
-        :logs="executionLogs"
-        title="执行日志"
-        subtitle="发布与阅读量采集摘要，[阅读量] 前缀为采集日志"
-        :limit="120"
-      />
     </div>
   </div>
 </template>

@@ -1,11 +1,18 @@
 import type {
+  AccountPreviewBounds,
+  AccountPreviewLoginInput,
+  AccountPreviewOpenInput,
+  AccountPreviewReloadInput,
+  AccountPreviewReorderInput,
+  AccountPreviewScrollInput,
+  AccountPreviewScrollState,
+  AccountPreviewTab,
+  AccountPreviewTabInput,
+  AccountPreviewWorkspace,
+  AccountPreviewZoomInput,
   AccountValidation,
-  CollectorBounds,
-  CollectorOpenInput,
-  CollectorSnapshot,
-  CollectorSwitchInput,
+  AccountCookieUploadSummary,
   ConnectionResult,
-  CookieUploadSummary,
   LogEvent,
   PublishEngine,
   PublishExecutionSummary,
@@ -19,44 +26,65 @@ import type {
 import type { Platform } from "@shared/constants";
 import { defineStore } from "pinia";
 
+function emptyPreview(): AccountPreviewWorkspace {
+  return {
+    tabs: [],
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function accountPayload(account: ServerAccount): ServerAccount {
+  return {
+    id: account.id,
+    platform: account.platform,
+    nickname: account.nickname,
+    uid: account.uid,
+    active: account.active
+  };
+}
+
 interface AppState {
   ready: boolean;
   busy: boolean;
+  accountsLoaded: boolean;
+  publishRunning: boolean;
   settings: Settings | null;
   auth: Awaited<ReturnType<typeof window.socialhub.auth.getStatus>> | null;
   connection: ConnectionResult | null;
   accounts: ServerAccount[];
   validations: Record<string, AccountValidation>;
-  collector: CollectorSnapshot;
+  preview: AccountPreviewWorkspace;
+  previewLoading: boolean;
+  previewHidden: boolean;
   logs: LogEvent[];
   recentLogKeys: string[];
   queue: PublishQueueItem[];
   articles: PublishedArticlePage;
-  lastUpload: CookieUploadSummary | null;
 }
 
 export const useAppStore = defineStore("app", {
   state: (): AppState => ({
     ready: false,
     busy: false,
+  publishRunning: false,
+    accountsLoaded: false,
     settings: null,
     auth: null,
     connection: null,
     accounts: [],
     validations: {},
-    collector: {
-      open: false,
-      slots: [],
-      updatedAt: new Date().toISOString()
-    },
+    preview: emptyPreview(),
+    previewLoading: false,
+    previewHidden: false,
     logs: [],
     recentLogKeys: [],
     queue: [],
-    articles: { total: 0, records: [] },
-    lastUpload: null
+    articles: { total: 0, records: [] }
   }),
   getters: {
     authenticated: (state) => Boolean(state.auth?.authenticated),
+    activePreviewTab: (state): AccountPreviewTab | undefined =>
+      state.preview.tabs.find((tab) => tab.tabId === state.preview.activeTabId),
     validationsList: (state) => Object.values(state.validations),
     invalidAccounts: (state) =>
       state.accounts.filter((account) => state.validations[account.id]?.valid === false),
@@ -79,12 +107,19 @@ export const useAppStore = defineStore("app", {
       ]);
       this.settings = settings;
       this.auth = auth;
-      this.ready = true;
-      if (auth.authenticated) {
-        await Promise.all([
-          this.refreshAccounts().catch(() => undefined),
-          this.refreshQueue().catch(() => undefined)
-        ]);
+      try {
+        if (auth.authenticated) {
+          await Promise.all([
+            this.refreshAccounts().catch(() => {
+              this.accountsLoaded = true;
+            }),
+            this.refreshQueue().catch(() => undefined)
+          ]);
+        } else {
+          this.accountsLoaded = true;
+        }
+      } finally {
+        this.ready = true;
       }
     },
 
@@ -96,14 +131,34 @@ export const useAppStore = defineStore("app", {
           void this.refreshAccounts().catch(() => undefined);
           void this.refreshQueue().catch(() => undefined);
         }
+        if (!auth.authenticated) {
+          void this.closePreview().catch(() => undefined);
+        }
       });
-      window.socialhub.accounts.onCollectorChanged((snapshot) => {
-        this.collector = snapshot;
+      window.socialhub.accounts.onPreviewChanged((snapshot) => {
+        this.preview = snapshot;
+      });
+      window.socialhub.accounts.onAccountSaved((account) => {
+        const index = this.accounts.findIndex((item) => item.id === account.id);
+        if (index >= 0) {
+          this.accounts[index] = account;
+        } else {
+          this.accounts.unshift(account);
+        }
+        this.validations[account.id] = {
+          id: account.id,
+          platform: account.platform,
+          nickname: account.nickname,
+          uid: account.uid,
+          valid: true,
+          message: "Cookie 已同步"
+        };
       });
       window.socialhub.accounts.onValidationChanged((results) => {
         this.validations = Object.fromEntries(results.map((item) => [item.id, item]));
       });
       window.socialhub.publish.onProgress((event) => {
+        this.updatePublishRunning(event.message);
         this.pushPublishProgress(event);
       });
       window.socialhub.metrics.onProgress((event) => {
@@ -125,7 +180,8 @@ export const useAppStore = defineStore("app", {
         const result = await window.socialhub.auth.login({ serverUrl });
         this.auth = result.status;
         this.settings = await window.socialhub.settings.get();
-        await Promise.all([this.refreshAccounts(), this.refreshQueue().catch(() => undefined)]);
+        await this.refreshAccounts();
+        await this.refreshQueue().catch(() => undefined);
       } finally {
         this.busy = false;
       }
@@ -137,55 +193,113 @@ export const useAppStore = defineStore("app", {
     },
 
     async logout() {
+      await this.closePreview().catch(() => undefined);
       await window.socialhub.auth.logout();
       this.auth = await window.socialhub.auth.getStatus();
       this.accounts = [];
       this.validations = {};
       this.queue = [];
+      this.accountsLoaded = true;
     },
 
     async refreshAccounts(platform?: Platform) {
-      this.accounts = await window.socialhub.accounts.list({ platform });
-      return this.accounts;
+      try {
+        this.accounts = await window.socialhub.accounts.list({ platform });
+        return this.accounts;
+      } finally {
+        this.accountsLoaded = true;
+      }
     },
 
     async validateAccounts(accountIds?: string[]) {
       const results = await window.socialhub.accounts.validate({ accountIds });
-      this.validations = Object.fromEntries(results.map((item) => [item.id, item]));
+      for (const item of results) {
+        this.validations[item.id] = item;
+      }
       return results;
     },
 
-    async openCollector(input: CollectorOpenInput) {
-      this.collector = await window.socialhub.accounts.openCollector(input);
-      return this.collector;
+    async uploadCachedCookies(): Promise<AccountCookieUploadSummary> {
+      this.busy = true;
+      try {
+        return await window.socialhub.accounts.uploadCachedCookies();
+      } finally {
+        this.busy = false;
+      }
     },
 
-    async openPlatformLogin(platform: Platform, expectedAccount?: ServerAccount) {
-      await window.socialhub.accounts.openPlatformLogin({ platform, expectedAccount });
+    async previewAccount(input: AccountPreviewOpenInput) {
+      this.previewLoading = true;
+      try {
+        this.preview = await window.socialhub.accounts.previewAccount({
+          account: accountPayload(input.account)
+        });
+        return this.preview;
+      } finally {
+        this.previewLoading = false;
+      }
     },
 
-    async inspectCollector(refresh = false) {
-      this.collector = await window.socialhub.accounts.inspectCollector({ refresh });
-      return this.collector;
+    async previewLogin(input: AccountPreviewLoginInput) {
+      this.previewLoading = true;
+      try {
+        this.preview = await window.socialhub.accounts.previewLogin({
+          platform: input.platform,
+          ...(input.account ? { account: accountPayload(input.account) } : {})
+        });
+        return this.preview;
+      } finally {
+        this.previewLoading = false;
+      }
     },
 
-    async uploadCookies() {
-      this.lastUpload = await window.socialhub.accounts.uploadReadyCookies();
-      await this.refreshAccounts();
-      return this.lastUpload;
+    async activatePreviewTab(input: AccountPreviewTabInput) {
+      this.preview = await window.socialhub.accounts.activatePreviewTab(input);
+      return this.preview;
     },
 
-    async closeCollector() {
-      await window.socialhub.accounts.closeCollector();
-      this.collector = await window.socialhub.accounts.inspectCollector();
+    async reorderPreviewTabs(input: AccountPreviewReorderInput) {
+      this.preview = await window.socialhub.accounts.reorderPreviewTabs(input);
+      return this.preview;
     },
 
-    async switchCollector(input: CollectorSwitchInput) {
-      this.collector = await window.socialhub.accounts.switchCollector(input);
+    async reloadPreview(input?: AccountPreviewReloadInput) {
+      this.preview = await window.socialhub.accounts.reloadPreview(input);
+      return this.preview;
     },
 
-    async setCollectorBounds(bounds: CollectorBounds) {
-      await window.socialhub.accounts.setCollectorBounds(bounds);
+    async closePreviewTab(input: AccountPreviewTabInput) {
+      this.preview = await window.socialhub.accounts.closePreviewTab(input);
+      return this.preview;
+    },
+
+    async setPreviewBounds(bounds: AccountPreviewBounds) {
+      await window.socialhub.accounts.setPreviewBounds(bounds);
+    },
+
+    getPreviewScroll(tabId?: string): Promise<AccountPreviewScrollState> {
+      return window.socialhub.accounts.getPreviewScroll(
+        tabId ? { tabId } : undefined
+      );
+    },
+
+    scrollPreview(input: AccountPreviewScrollInput): Promise<AccountPreviewScrollState> {
+      return window.socialhub.accounts.scrollPreview(input);
+    },
+
+    setPreviewZoom(input: AccountPreviewZoomInput): Promise<AccountPreviewScrollState> {
+      return window.socialhub.accounts.setPreviewZoom(input);
+    },
+
+    setPreviewHidden(hidden: boolean) {
+      this.previewHidden = hidden;
+    },
+
+    async closePreview() {
+      if (!this.preview.tabs.length) {
+        return;
+      }
+      this.preview = await window.socialhub.accounts.closePreview();
     },
 
     async refreshQueue() {
@@ -253,6 +367,7 @@ export const useAppStore = defineStore("app", {
     },
 
     async clearAuth() {
+      await this.closePreview().catch(() => undefined);
       await window.socialhub.settings.clearAuth();
       this.auth = await window.socialhub.auth.getStatus();
     },
@@ -266,6 +381,15 @@ export const useAppStore = defineStore("app", {
         message: event.message,
         occurredAt: event.occurredAt
       });
+    },
+
+    updatePublishRunning(message: string): void {
+      const text = String(message || "");
+      if (text.startsWith("开始发布：")) {
+        this.publishRunning = true;
+      } else if (text.startsWith("批量发布完成：")) {
+        this.publishRunning = false;
+      }
     },
 
     pushLog(event: LogEvent) {
