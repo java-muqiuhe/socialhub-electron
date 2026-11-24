@@ -1,5 +1,7 @@
 allowBuilds:
   electron-winstaller: false
+overrides:
+  '@electron/get': 5.1.0
 minimumReleaseAgeExclude:
   - '@vue/compiler-core@3.5.46'
   - '@vue/compiler-dom@3.5.46'

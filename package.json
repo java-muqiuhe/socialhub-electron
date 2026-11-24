@@ -30,16 +30,11 @@
     "@types/node": "^24.10.1",
     "@vitejs/plugin-vue": "^6.0.11",
     "electron": "44.11.5",
-    "electron-builder": "^26.18.0",
+    "electron-builder": "^26.18.1",
     "electron-vite": "^6.0.0",
     "typescript": "5.9.3",
     "vite": "^8.3.8",
     "vitest": "^5.1.1",
     "vue-tsc": "^3.2.5"
-  },
-  "build": {
-    "appId": "cn.salger.socialhub.electron",
-    "productName": "玑珐AI发布中心",
-    "executableName": "SocialHubElectron"
   }
 }
