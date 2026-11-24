@@ -22,6 +22,7 @@ export interface XiaohongshuNoteLike {
 export interface XiaohongshuContent {
   title: string;
   body: string;
+  bodyText: string;
   imageUrls: string[];
   topics: string[];
 }
@@ -127,11 +128,9 @@ export function buildXiaohongshuContent(
   if (topics.length > XHS_LIMITS.topicMax) {
     throw new Error(`小红书话题最多支持 ${XHS_LIMITS.topicMax} 个`);
   }
-  const body = buildXiaohongshuBody(
-    note.body?.trim() || collectTextBlocks(note.blocks),
-    topics,
-    note.declare
-  );
+  const bodySource = note.body?.trim() || collectTextBlocks(note.blocks);
+  const bodyText = buildXiaohongshuBody(bodySource, [], note.declare);
+  const body = buildXiaohongshuBody(bodySource, topics, note.declare);
   if ([...body.trim()].length < XHS_LIMITS.bodyMin) {
     throw new Error(`小红书最终正文少于 ${XHS_LIMITS.bodyMin} 个字`);
   }
@@ -147,5 +146,5 @@ export function buildXiaohongshuContent(
       `小红书图文笔记最多支持 ${XHS_LIMITS.imageMax} 张图片，当前 ${imageUrls.length} 张`
     );
   }
-  return { title, body, imageUrls, topics };
+  return { title, body, bodyText, imageUrls, topics };
 }

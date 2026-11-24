@@ -1,5 +1,5 @@
 import type { RawPublishQueueItem } from "../services/api-client";
-import type { TaskWindow } from "../browser/task-window";
+import type { NetworkResponse, TaskWindow } from "../browser/task-window";
 import { downloadMaterialToTemp } from "./material";
 import { PlatformHttp } from "./http";
 import { buildZhihuHtml, plainTextLength } from "./zhihu-content";
@@ -58,10 +58,11 @@ const XHS_FILE_SELECTORS = [
 ];
 const XHS_NOTE_MANAGER_URL = "https://creator.xiaohongshu.com/new/note-manager";
 
-interface XhsNoteItem {
+interface XhsPostedNote {
   id: string;
-  hrefs: string[];
-  text: string;
+  title: string;
+  xsecToken?: string;
+  xsecSource?: string;
 }
 
 export const XHS_OPEN_SHADOW_SCRIPT = `
@@ -522,13 +523,24 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
   const editorSelector = await input.taskWindow.waitForSelector(XHS_EDITOR_SELECTORS, {
     timeoutMs: 30_000
   });
-  await input.taskWindow.insertText(editorSelector, content.body);
+  await input.taskWindow.insertText(editorSelector, content.bodyText);
+  if (content.topics.length) {
+    await input.taskWindow.focusEditableAtEnd(editorSelector);
+    await input.taskWindow.insertTextAtCursor("\n\n");
+    for (let index = 0; index < content.topics.length; index += 1) {
+      input.onProgress?.(
+        `正在添加小红书话题 ${index + 1}/${content.topics.length}：#${content.topics[index]}…`
+      );
+      await addXhsTopic(input.taskWindow, editorSelector, content.topics[index]);
+    }
+  }
   await wait(1_000);
 
   input.onProgress?.("正在点击小红书发布按钮…");
   let submitStarted = false;
+  let response: NetworkResponse;
   try {
-    const response = await input.taskWindow.waitForResponse(
+    response = await input.taskWindow.waitForResponse(
       (url) =>
         url.includes("xiaohongshu.com") &&
         url.includes("/note") &&
@@ -542,8 +554,6 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
       },
       90_000
     );
-    const payload = response.json && typeof response.json === "object" ? response.json : undefined;
-    return await finalizeXhsOutcome(input, content, baselineIds, payload);
   } catch (error) {
     if (!submitStarted) {
       throw error;
@@ -557,6 +567,8 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
       });
     }
   }
+  const payload = response.json && typeof response.json === "object" ? response.json : undefined;
+  return await finalizeXhsOutcome(input, content, baselineIds, payload);
 }
 
 async function finalizeXhsOutcome(
@@ -603,9 +615,7 @@ async function finalizeXhsOutcome(
 
 async function readXhsBaselineIds(taskWindow: TaskWindow): Promise<Set<string> | null> {
   try {
-    await taskWindow.navigate(XHS_NOTE_MANAGER_URL, "xiaohongshu");
-    await wait(1_500);
-    return new Set((await readXhsNoteManagerItems(taskWindow)).map((item) => item.id));
+    return new Set((await readXhsPostedNotes(taskWindow)).map((item) => item.id));
   } catch {
     return null;
   }
@@ -621,27 +631,25 @@ async function recoverXhsNote(
     return undefined;
   }
   input.onProgress?.("未捕获小红书笔记 ID，正在回查笔记管理页…");
-  try {
-    await input.taskWindow.navigate(XHS_NOTE_MANAGER_URL, "xiaohongshu");
-  } catch {
-    return undefined;
-  }
   const titleFingerprint = compactMatchText(content.title);
-  const bodyFingerprint = compactMatchText(content.body.split("\n\n")[0] || "").slice(0, 30);
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const items = await readXhsNoteManagerItems(input.taskWindow);
-    const matched = items.find((item) => {
-      if (!item.id || baselineIds.has(item.id)) {
-        return false;
-      }
-      const text = compactMatchText(item.text);
-      return (
-        (titleFingerprint && text.includes(titleFingerprint)) ||
-        (bodyFingerprint && text.includes(bodyFingerprint))
-      );
-    });
+  const deadline = Date.now() + 75_000;
+  while (Date.now() < deadline) {
+    let notes: XhsPostedNote[] = [];
+    try {
+      notes = await readXhsPostedNotes(input.taskWindow);
+    } catch {
+      // 页面刷新期间接口偶尔不可用，继续下一轮。
+    }
+    const matched = notes.find(
+      (item) =>
+        !baselineIds.has(item.id) &&
+        (!titleFingerprint || compactMatchText(item.title).includes(titleFingerprint))
+    );
     if (matched) {
-      return { id: matched.id, contentUrl: pickXhsShareUrl(matched.hrefs) };
+      return {
+        id: matched.id,
+        contentUrl: xhsNoteUrl(matched.id, matched.xsecToken, matched.xsecSource)
+      };
     }
     await wait(2_000);
   }
@@ -652,18 +660,16 @@ async function findXhsShareUrl(
   taskWindow: TaskWindow,
   noteId: string
 ): Promise<string | undefined> {
-  try {
-    if (!taskWindow.webContents.getURL().startsWith(XHS_NOTE_MANAGER_URL)) {
-      await taskWindow.navigate(XHS_NOTE_MANAGER_URL, "xiaohongshu");
-      await wait(1_500);
-    }
-  } catch {
-    return undefined;
-  }
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const items = await readXhsNoteManagerItems(taskWindow);
-    const matched = items.find((item) => item.id === noteId);
-    const shareUrl = matched ? pickXhsShareUrl(matched.hrefs) : undefined;
+    let matched: XhsPostedNote | undefined;
+    try {
+      matched = (await readXhsPostedNotes(taskWindow)).find((item) => item.id === noteId);
+    } catch {
+      matched = undefined;
+    }
+    const shareUrl = matched
+      ? xhsNoteUrl(matched.id, matched.xsecToken, matched.xsecSource)
+      : undefined;
     if (shareUrl) {
       return shareUrl;
     }
@@ -672,77 +678,133 @@ async function findXhsShareUrl(
   return undefined;
 }
 
-async function readXhsNoteManagerItems(taskWindow: TaskWindow): Promise<XhsNoteItem[]> {
-  const result = await executeJavaScriptWithTimeout<XhsNoteItem[]>(
+async function readXhsPostedNotes(taskWindow: TaskWindow): Promise<XhsPostedNote[]> {
+  const response = await taskWindow.waitForResponse(
+    (candidate) => {
+      try {
+        const parsed = new URL(candidate);
+        return (
+          parsed.hostname === "creator.xiaohongshu.com" &&
+          parsed.pathname === "/api/galaxy/v2/creator/note/user/posted"
+        );
+      } catch {
+        return false;
+      }
+    },
+    () => taskWindow.navigate(XHS_NOTE_MANAGER_URL, "xiaohongshu"),
+    20_000
+  );
+  const payload = response.json;
+  if (!isRecord(payload) || !isRecord(payload.data) || !Array.isArray(payload.data.notes)) {
+    return [];
+  }
+  const notes: XhsPostedNote[] = [];
+  for (const value of payload.data.notes) {
+    if (!isRecord(value)) {
+      continue;
+    }
+    const id = String(value.id || "").trim();
+    if (!/^[0-9a-zA-Z]{8,}$/.test(id)) {
+      continue;
+    }
+    const xsecToken = String(value.xsec_token || "").trim();
+    const xsecSource = String(value.xsec_source || "").trim();
+    notes.push({
+      id,
+      title: String(value.display_title || value.title || "").trim(),
+      ...(xsecToken ? { xsecToken } : {}),
+      ...(xsecSource ? { xsecSource } : {})
+    });
+  }
+  return notes;
+}
+
+function xhsNoteUrl(noteId: string, xsecToken?: string, xsecSource?: string): string | undefined {
+  if (!xsecToken) {
+    return undefined;
+  }
+  return mergeXhsAccessParams(undefined, noteId, xsecToken, xsecSource);
+}
+
+async function addXhsTopic(
+  taskWindow: TaskWindow,
+  editorSelector: string,
+  topic: string
+): Promise<void> {
+  const name = normalizeXhsTopicName(topic);
+  if (!name) {
+    return;
+  }
+  const before = await countXhsTopicAnchors(taskWindow);
+  if (!(await taskWindow.focusEditableAtEnd(editorSelector))) {
+    throw new Error("未找到小红书正文编辑器");
+  }
+  await taskWindow.insertTextAtCursor("#");
+  await wait(300);
+  await taskWindow.typeText(name);
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    const clicked = await clickXhsTopicSuggestion(taskWindow, name);
+    if (clicked) {
+      await wait(400);
+      if ((await countXhsTopicAnchors(taskWindow)) > before) {
+        return;
+      }
+    }
+    await wait(300);
+  }
+  throw new Error(`小红书未找到话题：#${name}`);
+}
+
+function normalizeXhsTopicName(value: string): string {
+  return String(value || "")
+    .replace(/^#+/, "")
+    .replace(/\[[^\]]*\]$/, "")
+    .trim();
+}
+
+async function clickXhsTopicSuggestion(taskWindow: TaskWindow, topic: string): Promise<boolean> {
+  const clicked = await executeJavaScriptWithTimeout<boolean>(
     taskWindow.webContents,
     `
 (() => {
-  const results = new Map();
-  const roots = [];
-  const visit = (root) => {
-    roots.push(root);
-    if (!root.querySelectorAll) return;
-    for (const element of root.querySelectorAll("*")) {
-      if (element.shadowRoot) visit(element.shadowRoot);
-    }
-  };
-  visit(document);
-  const idFromHref = (value) => {
-    try {
-      const url = new URL(value, document.baseURI);
-      if (!url.hostname.endsWith("xiaohongshu.com")) return "";
-      const matched = url.pathname.match(/\/(?:explore|note-manager|discovery\\/item|notes?)\/([0-9a-zA-Z]+)\\/?$/);
-      return matched ? matched[1] : "";
-    } catch {
-      return "";
-    }
-  };
-  const take = (noteId, href, element) => {
-    if (!noteId) return;
-    let container = element;
-    let best = element;
-    for (let level = 0; level < 6 && container.parentElement; level += 1) {
-      container = container.parentElement;
-      const currentText = String(container.innerText || "").trim();
-      if (currentText.length > 600) break;
-      if (currentText) best = container;
-    }
-    const text = String(best.innerText || element.innerText || element.textContent || "")
-      .trim()
-      .slice(0, 500);
-    const current = results.get(noteId) || { id: noteId, hrefs: [], text: "" };
-    if (href && !current.hrefs.includes(href)) current.hrefs.push(href);
-    if (text.length > current.text.length) current.text = text;
-    results.set(noteId, current);
-  };
-  for (const root of roots) {
-    for (const anchor of root.querySelectorAll("a[href]")) {
-      take(idFromHref(anchor.href || ""), anchor.href || "", anchor);
-    }
-    for (const element of root.querySelectorAll("[data-note-id],[data-id]")) {
-      const noteId = String(element.getAttribute("data-note-id") || element.getAttribute("data-id") || "").trim();
-      if (/^[0-9a-zA-Z]{8,}$/.test(noteId)) take(noteId, "", element);
-    }
-  }
-  return Array.from(results.values());
+  const normalize = (value) =>
+    String(value || "")
+      .replace(/^#+/, "")
+      .replace(/\\s+/g, "")
+      .toLowerCase();
+  const target = normalize(${JSON.stringify(topic)});
+  const container = document.querySelector("#creator-editor-topic-container");
+  if (!container || !target) return false;
+  const items = Array.from(container.querySelectorAll(".item"));
+  const matched = items.find((item) => {
+    const name = item.querySelector(".name");
+    return name && normalize(name.textContent || name.innerText || "") === target;
+  });
+  if (!matched) return false;
+  const rect = matched.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return false;
+  const clickable = matched.querySelector(".name") || matched;
+  clickable.click();
+  return true;
 })()
 `,
-    8_000
+    3_000
   );
-  return Array.isArray(result) ? result.filter((item) => item && item.id) : [];
+  return clicked === true;
 }
 
-function pickXhsShareUrl(hrefs: string[]): string | undefined {
-  const candidates = hrefs
-    .map((href) => {
-      try {
-        return new URL(href).toString();
-      } catch {
-        return "";
-      }
-    })
-    .filter((url) => /xiaohongshu\.com/.test(url) && /\/(?:explore|discovery\/item)\//.test(url));
-  return candidates.find((url) => /[?&]xsec_token=/.test(url));
+async function countXhsTopicAnchors(taskWindow: TaskWindow): Promise<number> {
+  const count = await executeJavaScriptWithTimeout<number>(
+    taskWindow.webContents,
+    `document.querySelectorAll("a.tiptap-topic[data-topic]").length`,
+    3_000
+  );
+  return Number(count) || 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function compactMatchText(value: string): string {

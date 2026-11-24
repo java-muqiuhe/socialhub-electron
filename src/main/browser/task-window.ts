@@ -389,6 +389,79 @@ export class TaskWindow {
     }
   }
 
+  async focusEditableAtEnd(selector: string): Promise<boolean> {
+    const focused = await this.webContents.executeJavaScript(
+      `
+(() => {
+  const deepQuery = (targetSelector) => {
+    const visit = (root) => {
+      const found = root.querySelector?.(targetSelector);
+      if (found) return found;
+      if (!root.querySelectorAll) return null;
+      for (const element of root.querySelectorAll("*")) {
+        if (!element.shadowRoot) continue;
+        const nested = visit(element.shadowRoot);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    return visit(document);
+  };
+  const element = deepQuery(${JSON.stringify(selector)});
+  if (!element) return false;
+  element.focus();
+  if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+    const end = element.value.length;
+    element.setSelectionRange(end, end);
+    return true;
+  }
+  if (element.isContentEditable) {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    range.collapse(false);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    return true;
+  }
+  return false;
+})()
+`,
+      true
+    );
+    return Boolean(focused);
+  }
+
+  async insertTextAtCursor(text: string): Promise<void> {
+    await this.ensureDebugger();
+    await this.webContents.debugger.sendCommand("Input.insertText", { text });
+    await wait(100);
+  }
+
+  async typeText(text: string, delayMs = 80): Promise<void> {
+    if (!text) {
+      return;
+    }
+    await this.ensureDebugger();
+    for (const char of text) {
+      await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        key: char
+      });
+      await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+        type: "char",
+        key: char,
+        text: char,
+        unmodifiedText: char
+      });
+      await this.webContents.debugger.sendCommand("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: char
+      });
+      await wait(delayMs);
+    }
+  }
+
   async insertHtml(selector: string, html: string): Promise<void> {
     if (!(await this.focusEditable(selector))) {
       throw new Error(`未找到富文本编辑器：${selector}`);
