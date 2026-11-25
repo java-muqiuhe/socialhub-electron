@@ -22,7 +22,9 @@ win:
   icon: resources/icons/app.ico
 nsis:
   oneClick: false
+  perMachine: true
   allowToChangeInstallationDirectory: true
+  include: scripts/installer.nsh
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: 玑珐AI发布中心

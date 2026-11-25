@@ -23,6 +23,10 @@ process.env.TZ = "Asia/Shanghai";
 
 let mainWindow: BrowserWindow | null = null;
 let cleanupInProgress = false;
+let quitFallbackTimer: NodeJS.Timeout | undefined;
+
+const CLEANUP_TIMEOUT_MS = 3_000;
+const QUIT_WATCHDOG_MS = 5_000;
 
 app.setName("SocialHubElectron");
 const userDataPath =
@@ -143,8 +147,15 @@ async function bootstrap(): Promise<void> {
     event.preventDefault();
     scheduler.stop();
     accounts.stop();
+    if (!quitFallbackTimer) {
+      quitFallbackTimer = setTimeout(() => app.exit(0), QUIT_WATCHDOG_MS);
+    }
     void gracefulCleanup(accounts, scheduler, logger).finally(() => {
-      app.quit();
+      if (quitFallbackTimer) {
+        clearTimeout(quitFallbackTimer);
+        quitFallbackTimer = undefined;
+      }
+      app.exit(0);
     });
   });
 }
@@ -247,12 +258,17 @@ async function gracefulCleanup(
   cleanupInProgress = true;
   scheduler.stop();
   accounts.stop();
-  await accounts.closePreview().catch(() => undefined);
-  try {
-    await session.fromPartition(PARTITIONS.auth).clearCache();
-  } catch {
-    // 清理缓存失败不影响退出。
-  }
-  await logger.flush();
+  await Promise.race([
+    (async () => {
+      await accounts.closePreview().catch(() => undefined);
+      try {
+        await session.fromPartition(PARTITIONS.auth).clearCache();
+      } catch {
+        // 清理缓存失败不影响退出。
+      }
+      await logger.flush();
+    })(),
+    new Promise<void>((resolve) => setTimeout(resolve, CLEANUP_TIMEOUT_MS))
+  ]);
 }
 
