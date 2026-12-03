@@ -7,6 +7,7 @@ import { resolveMaterialUrl } from "./material";
 import { buildZhihuHtml, plainTextLength } from "./zhihu-content";
 import { readPlatformCookies } from "../browser/session-utils";
 import { PLATFORM_META } from "@shared/constants";
+import { redact } from "../services/logger";
 
 const ZHIHU_BASE = "https://www.zhihu.com";
 const ZHIHU_API_V4 = `${ZHIHU_BASE}/api/v4`;
@@ -14,6 +15,35 @@ const ZHIHU_CONTENT_PUBLISH = `${ZHIHU_API_V4}/content/publish`;
 const ZHIHU_CONTENT_DRAFTS = `${ZHIHU_API_V4}/content/drafts`;
 const ZHIHU_UPLOADED_IMAGES = "https://zhuanlan.zhihu.com/api/uploaded_images";
 const ZHIHU_LINK_CARD_INFOS = `${ZHIHU_API_V4}/editor/link_card_infos`;
+
+const ZHIHU_AUTH_FAILURE_PATTERN =
+  /(?:未登录|登录已过期|登录过期|登录失效|请先登录|重新登录|cookie.{0,12}(?:过期|失效)|session.{0,12}(?:expired|invalid)|login.{0,12}(?:expired|required)|unauthorized|token expired)/i;
+
+function assertZhihuRequestAccepted(status: number, text: string): void {
+  if (status !== 401 && status !== 403) {
+    return;
+  }
+  const bodyPreview = redact(text.slice(0, 300));
+  if (status === 403) {
+    console.warn(
+      `[zhihu][warning] platform=zhihu status=${status} body=${bodyPreview}`
+    );
+  }
+  if (status === 401 || ZHIHU_AUTH_FAILURE_PATTERN.test(text)) {
+    throw new AppError("PLATFORM_AUTH_REQUIRED", "知乎 Cookie 已失效，请重新授权账号");
+  }
+  throw new AppError(
+    "VALIDATION_FAILED",
+    "知乎请求被拒绝（403），可能是风控或 CSRF 校验，请稍后重试或重新授权",
+    {
+      context: {
+        platform: "zhihu",
+        status,
+        bodyPreview
+      }
+    }
+  );
+}
 
 export interface ZhihuPublishResult {
   contentUrl?: string;
@@ -32,12 +62,14 @@ export async function publishZhihu(input: {
   if (missing.length) {
     throw new AppError("COOKIE_MISSING", `知乎 Cookie 缺少必要字段：${missing.join("、")}`);
   }
+  const xsrfToken = cookies._xsrf?.trim();
   const http = new PlatformHttp(input.session, {
     "User-Agent": buildUserAgent(),
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     Referer: `${ZHIHU_BASE}/`,
     Origin: ZHIHU_BASE,
-    "x-requested-with": "fetch"
+    "x-requested-with": "fetch",
+    ...(xsrfToken ? { "x-xsrftoken": xsrfToken } : {})
   });
   input.onProgress?.("正在组装知乎正文内容…");
   const html = await buildZhihuHtml(
@@ -61,7 +93,7 @@ export async function publishZhihu(input: {
     }
     input.onProgress?.("正在提交知乎回答…");
     const payload = buildAnswerPayload(questionId, html, textLength);
-    const response = await publishContent(http, payload);
+    const response = await publishContent(http, payload, xsrfToken);
     const outcome = resolveOutcome(response, "answer", questionId);
     if (!outcome.platformPostId) {
       throw new AppError("WRITE_BACK_FAILED", "知乎发布成功但未解析到回答 ID");
@@ -74,7 +106,11 @@ export async function publishZhihu(input: {
   const title = (input.item.note.title || input.item.taskTitle || "无标题").trim().slice(0, 100);
   input.onProgress?.("正在提交知乎文章…");
   try {
-    const response = await publishContent(http, buildArticlePayload(title, draftId, html, textLength));
+    const response = await publishContent(
+      http,
+      buildArticlePayload(title, draftId, html, textLength),
+      xsrfToken
+    );
     return resolveOutcome(response, "article", undefined, draftId);
   } catch (error) {
     await deleteDraft(http, draftId).catch(() => undefined);
@@ -84,21 +120,21 @@ export async function publishZhihu(input: {
 
 async function publishContent(
   http: PlatformHttp,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  xsrfToken?: string
 ): Promise<Record<string, unknown>> {
   const response = await http.request(ZHIHU_CONTENT_PUBLISH, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Origin: "https://zhuanlan.zhihu.com",
-      Referer: "https://zhuanlan.zhihu.com/"
+      Referer: "https://zhuanlan.zhihu.com/",
+      ...(xsrfToken ? { "x-xsrftoken": xsrfToken } : {})
     },
     body: JSON.stringify(payload)
   });
   const text = await response.text();
-  if (response.status === 401 || response.status === 403) {
-    throw new AppError("PLATFORM_AUTH_REQUIRED", "知乎 Cookie 已失效，请重新授权账号");
-  }
+  assertZhihuRequestAccepted(response.status, text);
   if (!response.ok) {
     throw new AppError("INTERNAL_ERROR", `知乎发布失败：HTTP ${response.status} ${text.slice(0, 200)}`);
   }
@@ -246,9 +282,7 @@ export async function uploadImageByUrl(
     body: form.toString()
   });
   const text = await response.text();
-  if (response.status === 401 || response.status === 403) {
-    throw new AppError("PLATFORM_AUTH_REQUIRED", "知乎 Cookie 已失效，请重新授权账号");
-  }
+  assertZhihuRequestAccepted(response.status, text);
   if (response.ok) {
     try {
       const data = JSON.parse(text) as Record<string, unknown>;

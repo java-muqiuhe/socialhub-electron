@@ -94,6 +94,7 @@ export class AccountService {
           const account = await client.uploadCookie({
             platform: entry.platform,
             cookies: entry.cookies,
+            accountId: entry.accountId,
             nickname,
             uid
           });
@@ -392,19 +393,24 @@ export class AccountService {
     }
     current.attempts += 1;
     current.nextAttemptAt = Date.now() + SYNC_RETRY_MS;
-    await this.syncCandidate(candidate);
+    await this.syncCandidate(candidate, tab.accountId);
   }
 
-  private async syncCandidate(candidate: PreviewCookieCandidate): Promise<void> {
+  private async syncCandidate(
+    candidate: PreviewCookieCandidate,
+    accountId?: string
+  ): Promise<void> {
     this.preview.markSyncing(candidate.tabId);
     try {
       const client = this.auth.createClient();
       const account = await client.uploadCookie({
         platform: candidate.platform,
         cookies: candidate.cookieString,
+        accountId,
         nickname: candidate.nickname,
         uid: candidate.uid
       });
+      let cacheUpdated = true;
       await this.cookieStore
         .set({
           serverUrl: this.auth.getServerUrl(),
@@ -415,6 +421,7 @@ export class AccountService {
           cookies: candidate.cookieString
         })
         .catch((error) => {
+          cacheUpdated = false;
           this.logger.warning(
             "accounts",
             `${platformLabel(account.platform)}账号“${account.nickname}”Cookie 本地缓存写入失败：${
@@ -422,6 +429,11 @@ export class AccountService {
             }`
           );
         });
+      if (cacheUpdated && accountId && account.id !== accountId) {
+        await this.cookieStore
+          .remove(this.auth.getServerUrl(), accountId)
+          .catch(() => undefined);
+      }
       const syncTask = this.preview.markSynced(candidate.tabId, account);
       this.events.emit("account-saved", account);
       await syncTask;

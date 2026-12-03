@@ -133,6 +133,7 @@ export class ApiClient {
   async uploadCookie(input: {
     platform: Platform;
     cookies: string;
+    accountId?: string;
     nickname?: string;
     uid?: string;
   }): Promise<ServerAccount> {
@@ -140,6 +141,9 @@ export class ApiClient {
       platform: input.platform,
       cookies: input.cookies
     };
+    if (input.accountId) {
+      body.accountId = input.accountId;
+    }
     if (input.nickname) {
       body.nickname = input.nickname;
     }

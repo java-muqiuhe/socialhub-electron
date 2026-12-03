@@ -61,11 +61,6 @@ export async function buildZhihuHtml(
         if (names.length) {
           chunks.push(topicsToHtml(names));
         }
-      } else if (type === "declaration") {
-        const content = String(block.content || "").trim();
-        if (content) {
-          chunks.push(`<p><em>${escapeHtml(content)}</em></p>`);
-        }
       }
     }
     if (note.topicTags?.length) {

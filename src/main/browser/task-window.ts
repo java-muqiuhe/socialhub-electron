@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { HumanInteractor } from "./human-interaction";
 import {
   BrowserWindow,
   clipboard,
@@ -8,13 +9,25 @@ import {
   type WebContents
 } from "electron";
 import {
-  clearSessionPartition,
   configureBrowserSession,
   isAllowedPlatformUrl,
   openExternalIfHttp
 } from "./session-utils";
 import { withTimeout } from "./async-utils";
 import type { Platform } from "@shared/constants";
+
+// 系统剪贴板是进程全局资源：并发发布时多个窗口同时写/读会互相覆盖，
+// 导致正文粘错。把「写剪贴板 → 粘贴 → 还原」整段串成一条 Promise 链。
+let clipboardChain: Promise<void> = Promise.resolve();
+
+function withClipboardLock<T>(task: () => Promise<T>): Promise<T> {
+  const result = clipboardChain.then(task, task);
+  clipboardChain = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
 
 export interface TaskWindowOptions {
   partition: string;
@@ -35,6 +48,9 @@ export class TaskWindow {
   readonly window: BrowserWindow;
   readonly session: Session;
   private debuggerAttached = false;
+  private readonly human: HumanInteractor;
+  private lastMouseX = 0;
+  private lastMouseY = 0;
 
   private constructor(
     window: BrowserWindow,
@@ -42,6 +58,7 @@ export class TaskWindow {
   ) {
     this.window = window;
     this.session = targetSession;
+    this.human = new HumanInteractor(this);
   }
 
   static async create(options: TaskWindowOptions): Promise<TaskWindow> {
@@ -85,6 +102,75 @@ export class TaskWindow {
       20_000,
       "初始化平台浏览器超时"
     );
+  }
+
+  async executeJavaScript<T>(script: string): Promise<T> {
+    return (await this.webContents.executeJavaScript(script, true)) as T;
+  }
+
+  async humanizePage(): Promise<void> {
+    await this.human.scrollPage();
+  }
+
+  async humanHover(selector: string): Promise<boolean> {
+    return this.human.hoverElement(selector);
+  }
+
+  async humanClickButtonByText(names: string[], timeoutMs = 20_000): Promise<boolean> {
+    return this.human.clickButtonByText(names, timeoutMs);
+  }
+
+  async humanTypeText(selector: string, text: string): Promise<void> {
+    if (!(await this.focusEditable(selector))) {
+      throw new Error(`未找到可输入元素：${selector}`);
+    }
+    await this.clearFocusedEditable();
+    await this.human.typeText(selector, text);
+    const actual = await this.readEditableText(selector);
+    const expected = normalizeEditableText(text).slice(0, 16);
+    if (expected && !normalizeEditableText(actual).includes(expected)) {
+      await this.insertText(selector, text);
+    }
+  }
+
+  async mouseMove(x: number, y: number): Promise<void> {
+    await this.ensureDebugger();
+    this.lastMouseX = Math.max(0, Math.round(x));
+    this.lastMouseY = Math.max(0, Math.round(y));
+    await this.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: this.lastMouseX,
+      y: this.lastMouseY,
+      button: "none",
+      buttons: 0,
+      pointerType: "mouse"
+    });
+  }
+
+  async mouseDown(): Promise<void> {
+    await this.ensureDebugger();
+    await this.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: this.lastMouseX,
+      y: this.lastMouseY,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+      pointerType: "mouse"
+    });
+  }
+
+  async mouseUp(): Promise<void> {
+    await this.ensureDebugger();
+    await this.webContents.debugger.sendCommand("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: this.lastMouseX,
+      y: this.lastMouseY,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+      pointerType: "mouse"
+    });
   }
 
   private async initializeDebugger(): Promise<void> {
@@ -463,34 +549,36 @@ export class TaskWindow {
   }
 
   async insertHtml(selector: string, html: string): Promise<void> {
-    if (!(await this.focusEditable(selector))) {
-      throw new Error(`未找到富文本编辑器：${selector}`);
-    }
-    await this.clearFocusedEditable();
-    const plainText = htmlToPlainText(html);
-    const previous = await clipboard.read().catch(() => []);
-    await clipboard.write([
-      new ClipboardItem({
-        "text/plain": new Blob([plainText], { type: "text/plain" }),
-        "text/html": new Blob([html], { type: "text/html" })
-      })
-    ]);
-    try {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        await this.sendPasteShortcut();
-        await wait(attempt === 0 ? 800 : 1200);
-        if ((await this.readEditableText(selector)).trim()) {
-          return;
+    await withClipboardLock(async () => {
+      if (!(await this.focusEditable(selector))) {
+        throw new Error(`未找到富文本编辑器：${selector}`);
+      }
+      await this.clearFocusedEditable();
+      const plainText = htmlToPlainText(html);
+      const previous = await clipboard.read().catch(() => []);
+      await clipboard.write([
+        new ClipboardItem({
+          "text/plain": new Blob([plainText], { type: "text/plain" }),
+          "text/html": new Blob([html], { type: "text/html" })
+        })
+      ]);
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          await this.sendPasteShortcut();
+          await wait(attempt === 0 ? 800 : 1200);
+          if ((await this.readEditableText(selector)).trim()) {
+            return;
+          }
+        }
+        throw new Error(`富文本粘贴未生效：${selector}`);
+      } finally {
+        if (previous.length) {
+          await clipboard.write(previous).catch(() => undefined);
+        } else {
+          clipboard.clear();
         }
       }
-      throw new Error(`富文本粘贴未生效：${selector}`);
-    } finally {
-      if (previous.length) {
-        await clipboard.write(previous).catch(() => undefined);
-      } else {
-        clipboard.clear();
-      }
-    }
+    });
   }
 
   async readEditableText(selector: string): Promise<string> {
@@ -522,7 +610,7 @@ export class TaskWindow {
     );
   }
 
-  private async focusEditable(selector: string): Promise<boolean> {
+  async focusEditable(selector: string): Promise<boolean> {
     const focused = await this.webContents.executeJavaScript(
       `
 (() => {
@@ -563,7 +651,7 @@ export class TaskWindow {
     return Boolean(focused);
   }
 
-  private async clearFocusedEditable(): Promise<void> {
+  async clearFocusedEditable(): Promise<void> {
     await this.ensureDebugger();
     await this.dispatchShortcut("a", "KeyA", 65);
     await this.dispatchKey("Backspace", "Backspace", 8);
@@ -677,7 +765,6 @@ export class TaskWindow {
       }
       this.debuggerAttached = false;
     }
-    await clearSessionPartition(this.session);
     if (!this.window.isDestroyed()) {
       this.window.close();
     }

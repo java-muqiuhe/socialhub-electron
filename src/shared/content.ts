@@ -1,14 +1,3 @@
-const DECLARE_LABELS: Record<string, string> = {
-  original: "内容为自主创作",
-  repost: "内容为转载",
-  ai: "内容由 AI 生成",
-  fiction: "内容为虚构演绎",
-  spoiler: "包含剧透",
-  medical: "包含医疗建议",
-  finance: "包含理财内容",
-  ai_assisted: "包含 AI 辅助创作，作者对内容负责"
-};
-
 const TOPIC_LINE = /^\s*#[^#\s]+#(?:\s+#[^#\s]+#)*\s*$/;
 const HEADING = /^\s{0,3}(?:#{1,6}\s+|#{2,6}(?=[^\s#]))/;
 const HORIZONTAL_RULE = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})\s*$/;
@@ -24,12 +13,14 @@ const CODE = /`([^`\n]*)`/g;
 const HTML_BREAK = /<br\s*\/?>/gi;
 const HTML_TAG = /<\/?[A-Za-z][^>]*>/g;
 
-export function toPlainText(markdown: string): string {
+export function toPlainText(markdown: string, options: { stripImages?: boolean } = {}): string {
   let text = String(markdown || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   if (!text.trim()) {
     return "";
   }
-  text = text.replace(IMAGE, (_match, alt: string) => alt.trim());
+  text = options.stripImages
+    ? text.replace(IMAGE, "").replace(/\n{3,}/g, "\n\n")
+    : text.replace(IMAGE, (_match, alt: string) => alt.trim());
   text = text.replace(LINK, (_match, label: string, url: string) => {
     const cleanLabel = String(label || "").trim();
     const cleanUrl = String(url || "").trim();
@@ -75,14 +66,6 @@ export function toPlainText(markdown: string): string {
   return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-export function declarationText(value?: string | null): string | undefined {
-  const normalized = String(value || "").trim().toLowerCase();
-  if (!normalized || normalized === "none") {
-    return undefined;
-  }
-  return DECLARE_LABELS[normalized];
-}
-
 export function normalizeTopics(raw: unknown): string[] {
   let values: unknown[] = [];
   if (typeof raw === "string") {
@@ -126,24 +109,6 @@ export interface WeiboNoteLike {
   declare?: string;
   coverMaterials?: Array<Record<string, unknown>>;
   coverCreativeId?: string;
-}
-
-export function buildWeiboContent(note: WeiboNoteLike, taskTitle = ""): string {
-  const parts: string[] = [];
-  const title = toPlainText(note.title || taskTitle);
-  if (title) {
-    parts.push(title);
-  }
-  const source = note.body?.trim() || collectTextBlocks(note.blocks);
-  const body = toPlainText(source);
-  if (body) {
-    parts.push(body);
-  }
-  const declare = declarationText(note.declare);
-  if (declare) {
-    parts.push(declare);
-  }
-  return parts.filter(Boolean).join("\n\n");
 }
 
 export function collectTextBlocks(blocks?: Array<Record<string, unknown>>): string {

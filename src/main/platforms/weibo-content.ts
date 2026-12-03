@@ -18,13 +18,9 @@ export function buildWeiboApiContent(item: RawPublishQueueItem): string {
     parts.push(title);
   }
   const bodySource = note.body?.trim() || collectTextBlocks(note.blocks);
-  const body = toPlainText(bodySource);
+  const body = toPlainText(bodySource, { stripImages: true });
   if (body) {
     parts.push(body);
-  }
-  const declare = resolveDeclare(note.declare);
-  if (declare) {
-    parts.push(declare);
   }
   let content = parts.join("\n\n");
   for (const url of collectWeiboProductUrls(item)) {
@@ -133,21 +129,6 @@ export function appendWeiboTopic(content: string, topics: string[]): string {
 
 export function weiboTopics(item: RawPublishQueueItem): string[] {
   return collectWeiboTopicNames(item.note).slice(0, 3);
-}
-
-export function resolveDeclare(value?: string): string | undefined {
-  const labels: Record<string, string> = {
-    original: "内容为自主创作",
-    repost: "内容为转载",
-    ai: "内容由 AI 生成",
-    fiction: "内容为虚构演绎",
-    spoiler: "包含剧透",
-    medical: "包含医疗建议",
-    finance: "包含理财内容",
-    ai_assisted: "包含 AI 辅助创作，作者对内容负责"
-  };
-  const normalized = String(value || "").trim().toLowerCase();
-  return normalized && normalized !== "none" ? labels[normalized] : undefined;
 }
 
 function collectTextBlocks(blocks?: Array<Record<string, unknown>>): string {

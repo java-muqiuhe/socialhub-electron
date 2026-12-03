@@ -1,6 +1,7 @@
 import type { RawPublishQueueItem } from "../services/api-client";
 import type { NetworkResponse, TaskWindow } from "../browser/task-window";
 import { downloadMaterialToTemp } from "./material";
+import { selectPlatformDeclaration } from "./declaration";
 import { PlatformHttp } from "./http";
 import { buildZhihuHtml, plainTextLength } from "./zhihu-content";
 import { resolveLinkCard, resolveOutcome as resolveZhihuOutcome, uploadImageByUrl } from "./zhihu";
@@ -54,7 +55,8 @@ const XHS_EDITOR_SELECTORS = [
 const XHS_FILE_SELECTORS = [
   'input[type="file"][multiple][accept*="image"]',
   'input[type="file"][accept*="image"]',
-  'input[type="file"][multiple]'
+  'input[type="file"][multiple]',
+  'input[type="file"]'
 ];
 const XHS_NOTE_MANAGER_URL = "https://creator.xiaohongshu.com/new/note-manager";
 
@@ -122,6 +124,12 @@ async function publishZhihuDom(input: DomPublishInput): Promise<DomPublishResult
     const editorSelector = await openZhihuAnswerEditor(input.taskWindow);
     await input.taskWindow.insertHtml(editorSelector, html);
     await assertZhihuEditorContent(input.taskWindow, editorSelector, expectedLength, "写入回答后", html);
+    await selectPlatformDeclaration(
+      input.taskWindow,
+      "zhihu",
+      input.item.note.declare,
+      input.onProgress
+    );
     return submitZhihu(input, {
       isAnswer: true,
       questionId,
@@ -133,13 +141,20 @@ async function publishZhihuDom(input: DomPublishInput): Promise<DomPublishResult
   const title = (input.item.note.title || input.item.taskTitle || "无标题").trim().slice(0, 100);
   input.onProgress?.("正在打开知乎文章编辑器…");
   await input.taskWindow.navigate("https://zhuanlan.zhihu.com/write", "zhihu");
+  await input.taskWindow.humanizePage();
   const titleSelector = await input.taskWindow.waitForSelector(ZHIHU_TITLE_SELECTORS);
-  await input.taskWindow.insertText(titleSelector, title);
+  await input.taskWindow.humanTypeText(titleSelector, title);
   const editorSelector = await input.taskWindow.waitForSelector(ZHIHU_EDITOR_SELECTORS);
   await input.taskWindow.insertHtml(editorSelector, html);
   await assertZhihuEditorContent(input.taskWindow, editorSelector, expectedLength, "写入正文后", html);
   await uploadZhihuCover(input);
   await assertZhihuEditorContent(input.taskWindow, editorSelector, expectedLength, "上传封面后", html);
+  await selectPlatformDeclaration(
+    input.taskWindow,
+    "zhihu",
+    input.item.note.declare,
+    input.onProgress
+  );
   return submitZhihu(input, {
     isAnswer: false,
     questionId,
@@ -176,7 +191,7 @@ async function openZhihuAnswerEditor(taskWindow: TaskWindow): Promise<string> {
     3_000
   );
   if (!alreadyOpen) {
-    const clicked = await taskWindow.clickButtonByText(["写回答", "编辑回答", "继续回答"], 10_000);
+    const clicked = await taskWindow.humanClickButtonByText(["写回答", "编辑回答", "继续回答"], 10_000);
     if (!clicked) {
       const fallback = await executeJavaScriptWithTimeout<boolean>(
         taskWindow.webContents,
@@ -287,13 +302,13 @@ async function submitZhihu(
     const response = await input.taskWindow.waitForResponse(
       (url) => url.includes("/api/v4/content/publish") || url.includes("/api/v4/answers"),
       async () => {
-        const clicked = await input.taskWindow.clickButtonByText(options.publishButtons, 30_000);
+        const clicked = await input.taskWindow.humanClickButtonByText(options.publishButtons, 30_000);
         if (!clicked) {
           throw new Error(isAnswer ? "未找到知乎回答发布按钮" : "未找到知乎文章发布按钮");
         }
         await wait(800);
         if (options.confirmButtons.length) {
-          await input.taskWindow.clickButtonByText(options.confirmButtons, 2_000);
+          await input.taskWindow.humanClickButtonByText(options.confirmButtons, 2_000);
         }
       },
       90_000
@@ -375,8 +390,9 @@ async function publishWeiboDom(input: DomPublishInput): Promise<DomPublishResult
   });
   // 微博首页先渲染骨架，React 完成水合后可能覆盖过早写入的输入值。
   await wait(1_200);
+  await input.taskWindow.humanizePage();
   const content = appendWeiboTopic(buildWeiboApiContent(input.item), weiboTopics(input.item));
-  await input.taskWindow.insertText(editorSelector, content);
+  await input.taskWindow.humanTypeText(editorSelector, content);
   await wait(800);
   if (!(await input.taskWindow.readEditableText(editorSelector)).trim()) {
     await input.taskWindow.insertText(editorSelector, content);
@@ -428,13 +444,19 @@ async function publishWeiboDom(input: DomPublishInput): Promise<DomPublishResult
   if (!(await input.taskWindow.readEditableText(editorSelector)).trim()) {
     throw new AppError("VALIDATION_FAILED", "微博正文未写入编辑器，请重试");
   }
+  await selectPlatformDeclaration(
+    input.taskWindow,
+    "weibo",
+    input.item.note.declare,
+    input.onProgress
+  );
   input.onProgress?.("正在提交微博动态…");
   let payload: Record<string, unknown> | undefined;
   try {
     const response = await input.taskWindow.waitForResponse(
       (url) => url.includes("/ajax/statuses/update") || url.includes("/ajax/statuses/longtext"),
       async () => {
-        const clicked = await input.taskWindow.clickButtonByText(
+        const clicked = await input.taskWindow.humanClickButtonByText(
           ["发送", "发布"],
           noteType === "video" ? 90_000 : 60_000
         );
@@ -493,11 +515,18 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
   await input.taskWindow.installInitScript(XHS_OPEN_SHADOW_SCRIPT);
   await input.taskWindow.navigate("https://creator.xiaohongshu.com/publish/publish?from=menu", "xiaohongshu");
   await wait(1_500);
+  await input.taskWindow.humanizePage();
   if (input.taskWindow.webContents.getURL().toLowerCase().includes("/login")) {
     throw new AppError("PLATFORM_AUTH_REQUIRED", "小红书登录态已失效，请重新授权账号");
   }
   input.onProgress?.("正在选择“上传图文”…");
-  await input.taskWindow.clickButtonByText(["上传图文"], 2_000);
+  let clicked = await input.taskWindow.humanClickButtonByText(["上传图文"], 2_000);
+  if (!clicked) {
+    clicked = await input.taskWindow.clickButtonByText(["上传图文"], 8_000);
+  }
+  if (!clicked) {
+    throw new AppError("VALIDATION_FAILED", "未找到小红书“上传图文”入口");
+  }
   await input.taskWindow.waitForSelector(XHS_FILE_SELECTORS, { attached: true, timeoutMs: 20_000 });
   const files: string[] = [];
   for (let index = 0; index < content.imageUrls.length; index += 1) {
@@ -519,11 +548,11 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
   const titleSelector = await input.taskWindow.waitForSelector(XHS_TITLE_SELECTORS, {
     timeoutMs: 30_000
   });
-  await input.taskWindow.insertText(titleSelector, content.title);
+  await input.taskWindow.humanTypeText(titleSelector, content.title);
   const editorSelector = await input.taskWindow.waitForSelector(XHS_EDITOR_SELECTORS, {
     timeoutMs: 30_000
   });
-  await input.taskWindow.insertText(editorSelector, content.bodyText);
+  await input.taskWindow.humanTypeText(editorSelector, content.bodyText);
   if (content.topics.length) {
     await input.taskWindow.focusEditableAtEnd(editorSelector);
     await input.taskWindow.insertTextAtCursor("\n\n");
@@ -535,6 +564,12 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
     }
   }
   await wait(1_000);
+  await selectPlatformDeclaration(
+    input.taskWindow,
+    "xiaohongshu",
+    input.item.note.declare,
+    input.onProgress
+  );
 
   input.onProgress?.("正在点击小红书发布按钮…");
   let submitStarted = false;
@@ -546,7 +581,7 @@ async function publishXiaohongshuDom(input: DomPublishInput): Promise<DomPublish
         url.includes("/note") &&
         (url.includes("/api/sns/") || url.includes("/web_api/") || url.includes("/publish/")),
       async () => {
-        const clicked = await input.taskWindow.clickButtonByText(["发布"], 120_000);
+        const clicked = await input.taskWindow.humanClickButtonByText(["发布"], 120_000);
         if (!clicked) {
           throw new Error("未找到小红书发布按钮");
         }

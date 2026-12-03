@@ -1,4 +1,4 @@
-import { collectTextBlocks, declarationText, normalizeTopics, toPlainText } from "./content";
+import { collectTextBlocks, normalizeTopics, toPlainText } from "./content";
 
 export const XHS_LIMITS = {
   titleMax: 20,
@@ -57,17 +57,12 @@ export function collectXiaohongshuTopics(note: XiaohongshuNoteLike): string[] {
 
 export function buildXiaohongshuBody(
   body: string,
-  topics: string[] = [],
-  declare?: string
+  topics: string[] = []
 ): string {
   const parts: string[] = [];
-  const plain = toPlainText(body);
+  const plain = toPlainText(body, { stripImages: true });
   if (plain) {
     parts.push(plain);
-  }
-  const declareLabel = declarationText(declare);
-  if (declareLabel) {
-    parts.push(declareLabel);
   }
   if (topics.length) {
     parts.push(topics.map((topic) => `#${topic}[${topic}]#`).join(" "));
@@ -129,8 +124,8 @@ export function buildXiaohongshuContent(
     throw new Error(`小红书话题最多支持 ${XHS_LIMITS.topicMax} 个`);
   }
   const bodySource = note.body?.trim() || collectTextBlocks(note.blocks);
-  const bodyText = buildXiaohongshuBody(bodySource, [], note.declare);
-  const body = buildXiaohongshuBody(bodySource, topics, note.declare);
+  const bodyText = buildXiaohongshuBody(bodySource, []);
+  const body = buildXiaohongshuBody(bodySource, topics);
   if ([...body.trim()].length < XHS_LIMITS.bodyMin) {
     throw new Error(`小红书最终正文少于 ${XHS_LIMITS.bodyMin} 个字`);
   }
