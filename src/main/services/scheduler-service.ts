@@ -10,7 +10,6 @@ export class SchedulerService {
   private publishTimer?: NodeJS.Timeout;
   private metricTimer?: NodeJS.Timeout;
   private lastMetricDay?: string;
-  private publishBusy = false;
 
   constructor(
     private readonly auth: AuthService,
@@ -18,9 +17,10 @@ export class SchedulerService {
     private readonly settings: SettingsService,
     private readonly logger: LogService,
     private readonly handlers: {
-      runDue: () => Promise<{ total: number }>;
+      runDue: (snapshot: PublishQueueItem[]) => Promise<{ total: number }>;
       collectMetrics: (force: boolean) => Promise<unknown>;
       listQueue: () => Promise<PublishQueueItem[]>;
+      isInFlight: (itemId: string) => boolean;
     }
   ) {
     this.auth.onChanged(() => this.restart());
@@ -65,20 +65,22 @@ export class SchedulerService {
     this.validateTimer = undefined;
     this.publishTimer = undefined;
     this.metricTimer = undefined;
-    this.publishBusy = false;
   }
 
   private async tickPublish(): Promise<void> {
-    if (this.publishBusy || !this.auth.getStatus().authenticated) {
+    if (!this.auth.getStatus().authenticated) {
       return;
     }
     try {
       const queue = await this.handlers.listQueue();
-      if (!queue.some((item) => isDue(item.planPublishAt))) {
+      // 只领取尚未被当前发布批次占用的到期任务，新批次可与其他批次并行。
+      const claimable = queue.filter(
+        (item) => isDue(item.planPublishAt) && !this.handlers.isInFlight(item.id)
+      );
+      if (!claimable.length) {
         return;
       }
-      this.publishBusy = true;
-      const summary = await this.handlers.runDue();
+      const summary = await this.handlers.runDue(claimable);
       if (summary.total > 0) {
         this.logger.info("publish", `自动执行到期任务 ${summary.total} 条`);
       }
@@ -87,8 +89,6 @@ export class SchedulerService {
         "publish",
         `自动检查发布队列失败：${error instanceof Error ? error.message : String(error)}`
       );
-    } finally {
-      this.publishBusy = false;
     }
   }
 

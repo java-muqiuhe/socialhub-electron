@@ -15,10 +15,11 @@ import type { RawPublishQueueItem } from "./api-client";
 import type { LogService } from "./logger";
 import type { SettingsService } from "./settings-service";
 
+const MAX_CONCURRENT_PUBLISH = 3;
+
 export class PublishService {
   private readonly events = new EventEmitter();
   private readonly inFlight = new Set<string>();
-  private executionActive = false;
 
   constructor(
     private readonly auth: AuthService,
@@ -56,10 +57,12 @@ export class PublishService {
     return this.execute(selected, input.allowEarly);
   }
 
-  async runDue(): Promise<PublishExecutionSummary> {
+  async runDue(snapshot?: PublishQueueItem[]): Promise<PublishExecutionSummary> {
     this.auth.requireToken();
-    const queue = await this.auth.createClient().listPublishQueue();
-    const due = queue.filter((item) => isDue(item.planPublishAt));
+    const queue = snapshot ?? (await this.auth.createClient().listPublishQueue());
+    const due = queue.filter(
+      (item) => isDue(item.planPublishAt) && !this.inFlight.has(item.id)
+    );
     if (!due.length) {
       return emptySummary();
     }
@@ -80,62 +83,82 @@ export class PublishService {
   }
 
   isRunning(): boolean {
-    return this.executionActive || this.inFlight.size > 0;
+    return this.inFlight.size > 0;
+  }
+
+  isInFlight(itemId: string): boolean {
+    return this.inFlight.has(itemId);
   }
 
   private async execute(
-    items: RawPublishQueueItem[],
+    items: Array<PublishQueueItem | RawPublishQueueItem>,
     allowEarly: boolean
   ): Promise<PublishExecutionSummary> {
-    if (this.executionActive) {
-      throw new AppError("VALIDATION_FAILED", "发布任务正在执行，请等待当前批次完成");
-    }
-    const conflict = items.find((item) => this.inFlight.has(item.id));
+    const rawItems: RawPublishQueueItem[] = items.map((item) =>
+      "cookies" in item ? item : { ...item, cookies: "" }
+    );
+    const engine = this.settings.get().publishEngine;
+    // 检查与领取必须在任何 await 之前同步完成，inFlight 是唯一的去重机制。
+    const conflict = rawItems.find((item) => this.inFlight.has(item.id));
     if (conflict) {
       throw new AppError("VALIDATION_FAILED", `任务 ${conflict.id} 正在执行，请勿重复提交`);
     }
-    this.executionActive = true;
-    const engine = this.settings.get().publishEngine;
-    for (const item of items) {
+    for (const item of rawItems) {
       this.inFlight.add(item.id);
     }
     const summary: PublishExecutionSummary = {
-      total: items.length,
+      total: rawItems.length,
       successCount: 0,
       failedCount: 0,
       results: [],
       errors: []
     };
-    const traceId = this.logger.createTraceId();
-    try {
-      for (let index = 0; index < items.length; index += 1) {
-        const item = items[index];
-        const label = `[${index + 1}/${items.length}] ${platformName(item.platform)} · ${
+    const batchTraceId = this.logger.createTraceId();
+    let nextIndex = 0;
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= rawItems.length) {
+          return;
+        }
+        const item = rawItems[index];
+        const traceId = this.logger.createTraceId();
+        const label = `[${index + 1}/${rawItems.length}] ${platformName(item.platform)} · ${
           item.accountNickname || item.accountId
         } · ${item.note.title || item.taskTitle || item.id}`;
-        this.progress(traceId, item.id, "info", `开始发布：${label}`);
-        const result = await this.executeItem(item, allowEarly, traceId, engine);
-        summary.results.push(result);
-        if (result.success) {
-          summary.successCount += 1;
-        } else {
-          summary.failedCount += 1;
-          if (result.error) {
-            summary.errors.push(result.error);
-          }
+        try {
+          this.progress(traceId, item.id, "info", `开始发布：${label}`);
+          const result = await this.executeItem(item, allowEarly, traceId, engine);
+          this.recordResult(summary, result);
+        } catch (error) {
+          const message = `发布任务执行异常：${errorMessage(error)}`;
+          this.progress(traceId, item.id, "error", message);
+          this.recordResult(summary, { itemId: item.id, success: false, error: message });
+        } finally {
+          this.inFlight.delete(item.id);
         }
       }
-      this.progress(
-        traceId,
-        undefined,
-        summary.failedCount ? "warning" : "success",
-        `批量发布完成：成功 ${summary.successCount}/${summary.total}`
-      );
-      return summary;
-    } finally {
-      this.executionActive = false;
-      for (const item of items) {
-        this.inFlight.delete(item.id);
+    };
+    const workerCount = Math.min(MAX_CONCURRENT_PUBLISH, rawItems.length);
+    await Promise.allSettled(Array.from({ length: workerCount }, () => worker()));
+    this.progress(
+      batchTraceId,
+      undefined,
+      summary.failedCount ? "warning" : "success",
+      `批量发布完成（并发上限 ${MAX_CONCURRENT_PUBLISH}，任务进度可能交错）：成功 ${summary.successCount}/${summary.total}`
+    );
+    return summary;
+  }
+
+  private recordResult(summary: PublishExecutionSummary, result: PublishItemResult): void {
+    summary.results.push(result);
+    if (result.success) {
+      summary.successCount += 1;
+    } else {
+      summary.failedCount += 1;
+      if (result.error) {
+        summary.errors.push(result.error);
       }
     }
   }

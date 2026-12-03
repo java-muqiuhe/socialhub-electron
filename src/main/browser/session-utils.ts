@@ -12,7 +12,14 @@ export function buildBrowserUserAgent(): string {
   );
 }
 
+type ConfiguredSession = Session & { __shHeadersConfigured?: boolean };
+
 export function configureBrowserSession(targetSession: Session): void {
+  const configuredSession = targetSession as ConfiguredSession;
+  if (configuredSession.__shHeadersConfigured) {
+    return;
+  }
+  configuredSession.__shHeadersConfigured = true;
   targetSession.setUserAgent(buildBrowserUserAgent(), "zh-CN,zh;q=0.9");
   targetSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
     callback(false);

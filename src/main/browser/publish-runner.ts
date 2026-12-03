@@ -36,10 +36,16 @@ export class PublishRunner {
   ): Promise<PublishRunOutcome> {
     const partition = newTaskPartition(PARTITIONS.publish(item.id));
     const noteType = String(item.noteType || item.note.noteType || "image_text").toLowerCase();
-    const useDom =
+    let useDom =
       this.engine === "dom" ||
       item.platform === "xiaohongshu" ||
       (item.platform === "weibo" && noteType === "video");
+    const weiboDeclare =
+      item.platform === "weibo" ? String(item.note.declare ?? "").trim() : "";
+    if (weiboDeclare && weiboDeclare.toLowerCase() !== "none") {
+      onProgress?.("微博带内容声明，切换为 DOM 模式");
+      useDom = true;
+    }
     if (!useDom) {
       return this.runApi(item, partition, onProgress);
     }
@@ -130,6 +136,7 @@ export class PublishRunner {
       };
     } finally {
       await taskWindow.close();
+      await clearSessionPartition(taskWindow.session);
     }
   }
 }

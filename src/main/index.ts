@@ -133,9 +133,10 @@ async function bootstrap(): Promise<void> {
   });
 
   const scheduler = new SchedulerService(auth, accounts, settings, logger, {
-    runDue: () => publish.runDue(),
+    runDue: (snapshot) => publish.runDue(snapshot),
     collectMetrics: (force) => metrics.collect({ force }),
-    listQueue: () => publish.listQueue()
+    listQueue: () => publish.listQueue(),
+    isInFlight: (itemId) => publish.isInFlight(itemId)
   });
   await auth.initialize();
   scheduler.restart();

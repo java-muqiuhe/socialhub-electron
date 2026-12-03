@@ -86,6 +86,7 @@ export const SSO_REDIRECTS = {
 export const PARTITIONS = {
   auth: "persist:socialhub-auth",
   preview: (sessionId: string) => `preview-${sessionId}`,
+  account: (accountId: string) => `persist:publish-account-${accountId}`,
   publish: (itemId: string) => `publish-${itemId}`,
   metric: (accountId: string, runId: string) => `metric-${accountId}-${runId}`
 } as const;
